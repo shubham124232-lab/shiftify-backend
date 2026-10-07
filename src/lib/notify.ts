@@ -30,6 +30,12 @@ const CATEGORY_BY_TYPE: Partial<Record<NotificationType, PreferenceCategory>> = 
   COORDINATOR_CONNECTION_DECLINED: "connectionsAndInvites", COORDINATOR_ENQUIRY_RECEIVED: "connectionsAndInvites",
 };
 
+const WORKER_ALERT_BY_TYPE: Partial<Record<NotificationType, string>> = {
+  JOB_INVITE_RECEIVED: "INVITATIONS", DIRECT_CONNECT_REQUEST: "INVITATIONS",
+  JOB_SHORTLISTED: "CONNECTIONS", JOB_SELECTED: "CONNECTIONS", JOB_APPLICATION_VIEWED: "CONNECTIONS",
+  JOB_ASSIGNMENT_CONFIRMED: "CONFIRMATIONS", JOB_CONFIRMED: "CONFIRMATIONS",
+};
+
 // Bodies carry OTP codes, so they are logged/captured/returned only when the
 // fail-safe flags in config/env.ts allow it (local runtime; staging opt-in for responses).
 const isDev = devCodesEnabled;
@@ -123,12 +129,54 @@ async function sendPushNotification(
       if (!pref.pushEnabled || (category && !pref[category])) {
         return {};
       }
+      // Provider doc PR-N02 — quiet hours (Rapid/Urgent exempt), and location/service filters on job alerts.
+      const pp = (pref.providerPrefs ?? null) as {
+        quietHoursEnabled?: boolean; quietStart?: string; quietEnd?: string; urgentExceptions?: boolean;
+        locationFilter?: string[]; serviceFilter?: string[];
+        channelByUrgency?: Record<string, string[]>;
+        workerAlerts?: Record<string, { on: boolean; frequency: string }>;
+      } | null;
+      // SW doc Window 46 — a worker can switch individual alert types off.
+      if (pp?.workerAlerts) {
+        const urgency = ((data ?? {}) as { urgency?: string }).urgency;
+        const alertKey = WORKER_ALERT_BY_TYPE[type] ?? (urgency && ["RAPID", "URGENT", "LAST_MINUTE", "ROUTINE"].includes(urgency) && (type === "NEW_JOB_NEARBY" || type === "EMERGENCY_NEARBY") ? urgency : undefined);
+        if (alertKey && pp.workerAlerts[alertKey]?.on === false) return {};
+      }
+      if (pp) {
+        const meta = (data ?? {}) as { urgency?: string; suburb?: string; category?: string };
+        const fast = meta.urgency === "RAPID" || meta.urgency === "URGENT";
+        if (pp.quietHoursEnabled && pp.quietStart && pp.quietEnd && !(fast && pp.urgentExceptions !== false)) {
+          const d = new Date();
+          const mins = d.getHours() * 60 + d.getMinutes();
+          const toMin = (s: string) => Number(s.slice(0, 2)) * 60 + Number(s.slice(3, 5));
+          const s = toMin(pp.quietStart), e = toMin(pp.quietEnd);
+          const inQuiet = s <= e ? mins >= s && mins < e : mins >= s || mins < e;
+          if (inQuiet) return {};
+        }
+        const allowed = meta.urgency ? pp.channelByUrgency?.[meta.urgency] : undefined;
+        if (allowed && !allowed.includes("PUSH")) return {};
+        if (type === "NEW_JOB_NEARBY") {
+          if (pp.locationFilter?.length && meta.suburb && !pp.locationFilter.some((l) => l.toLowerCase() === meta.suburb!.toLowerCase())) return {};
+          if (pp.serviceFilter?.length && meta.category && !pp.serviceFilter.includes(meta.category)) return {};
+        }
+      }
     }
   }
 
   await prisma.notification.create({
     data: { userId, type, title, body, data: data ?? undefined },
   });
+
+  // Provider doc PR-N02 — organisation-wide alerts also reach the assigned administrator, and an unconfirmed
+  // fast request escalates to the backup administrator.
+  const orgPref = await prisma.notificationPreference.findUnique({ where: { userId }, select: { providerPrefs: true } });
+  const orgPp = (orgPref?.providerPrefs ?? null) as { assignedAdminId?: string | null; backupAdminId?: string | null } | null;
+  if (orgPp) {
+    const extra = [orgPp.assignedAdminId, type === "REQUEST_STARTING_UNCONFIRMED" ? orgPp.backupAdminId : null].filter((x): x is string => !!x && x !== userId);
+    for (const adminId of extra) {
+      await prisma.notification.create({ data: { userId: adminId, type, title, body, data: data ?? undefined } });
+    }
+  }
 
   if (devInboxEnabled) console.log(`[notify:push] userId=${userId}  title="${title}"  body="${body}"`);
 

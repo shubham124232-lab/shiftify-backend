@@ -33,6 +33,14 @@ async function requireCaps(providerUserId: string) {
   return caps;
 }
 
+// Managed worker login accounts (created at /linking/workers) are also Internal
+// Workforce, so they share the Team Member allowance with invited roster entries.
+function countManagedWorkers(providerUserId: string) {
+  return prisma.user.count({
+    where: { parentUserId: providerUserId, accountType: "MANAGED", roles: { some: { role: "SUPPORT_WORKER" } } },
+  });
+}
+
 // ─── Branches ───────────────────────────────────────────────────────────────
 
 // "PROVIDER_ORG_STARTER_ANNUAL" -> "Starter" for user-facing capacity messages.
@@ -162,10 +170,13 @@ export async function createTeamMember(providerUserId: string, input: CreateTeam
   // or swapping people out, cannot be used to exceed the plan limit.
   const alreadyCounted = !!existing?.removedAt && existing.removedAt >= caps.periodStart;
   if (caps.maxTeamMembers != null && !alreadyCounted) {
-    const count = await prisma.providerTeamMember.count({
-      where: { providerUserId, OR: [{ removedAt: null }, { removedAt: { gte: caps.periodStart } }] },
-    });
-    if (count >= caps.maxTeamMembers) {
+    const [rosterCount, managedCount] = await Promise.all([
+      prisma.providerTeamMember.count({
+        where: { providerUserId, OR: [{ removedAt: null }, { removedAt: { gte: caps.periodStart } }] },
+      }),
+      countManagedWorkers(providerUserId),
+    ]);
+    if (rosterCount + managedCount >= caps.maxTeamMembers) {
       throw new ApiError(
         403,
         "SUBSCRIPTION_LIMIT",
@@ -178,7 +189,11 @@ export async function createTeamMember(providerUserId: string, input: CreateTeam
     // Re-adding someone previously removed: restore the same row instead of creating a duplicate.
     const restored = await prisma.providerTeamMember.update({
       where: { id: existing.id },
-      data: { removedAt: null, branchId: input.branchId, name: input.name, skills: input.skills ?? [] },
+      data: {
+        removedAt: null, branchId: input.branchId, name: input.name, skills: input.skills ?? [],
+        email: input.email ?? null, relationshipType: input.relationshipType, locations: input.locations ?? [], consentAcknowledgedAt: new Date(),
+        accessLevel: input.accessLevel ?? null, profileVisibility: input.profileVisibility ?? null,
+      },
     });
     const _dev_code = await sendVerificationSms(restored.id, providerUserId);
     return { ...restored, _dev_code };
@@ -191,6 +206,12 @@ export async function createTeamMember(providerUserId: string, input: CreateTeam
       name: input.name,
       mobile: input.mobile,
       skills: input.skills ?? [],
+      email: input.email ?? null,
+      relationshipType: input.relationshipType,
+      locations: input.locations ?? [],
+      accessLevel: input.accessLevel ?? null,
+      profileVisibility: input.profileVisibility ?? null,
+      consentAcknowledgedAt: new Date(),
     },
   });
 
@@ -204,6 +225,7 @@ export async function listTeamMembers(providerUserId: string) {
     orderBy: { createdAt: "asc" },
     select: {
       id: true, name: true, mobile: true, skills: true, inviteStatus: true,
+      email: true, relationshipType: true, locations: true, accessLevel: true, profileVisibility: true,
       mobileVerifiedAt: true, claimedByUserId: true, createdAt: true,
       branch: { select: { id: true, name: true } },
     },
@@ -279,17 +301,69 @@ export async function confirmTeamMemberVerification(
 export async function getCapacitySummary(providerUserId: string) {
   const caps = await getActiveProviderOrgCaps(providerUserId);
   if (!caps) return null;
-  const [teamMembers, administrators, branches] = await Promise.all([
+  const [rosterMembers, managedWorkers, administrators, branches] = await Promise.all([
     prisma.providerTeamMember.count({
       where: { providerUserId, OR: [{ removedAt: null }, { removedAt: { gte: caps.periodStart } }] },
     }),
+    countManagedWorkers(providerUserId),
     prisma.providerAdministrator.count({ where: { providerUserId } }),
     prisma.providerBranch.count({ where: { providerUserId } }),
   ]);
   return {
     planLabel: planLabel(caps.planKey),
-    teamMembers:    { used: teamMembers,    max: caps.maxTeamMembers },
+    teamMembers:    { used: rosterMembers + managedWorkers, max: caps.maxTeamMembers },
     administrators: { used: administrators, max: caps.maxAdministrators },
     branches:       { used: branches,       max: caps.maxBranches },
   };
+}
+
+// Unified inbox (PR-M01) — worker responses to the Provider's staffing requests and the
+// Provider's own responses to other people's opportunities, with every status kept so the
+// PR-M02 staffing/opportunity status labels can be shown. Direct enquiries come from
+// /direct-inquiries/received.
+const INBOX_JOB = { id: true, title: true, suburb: true, urgency: true, status: true, scheduledStartAt: true } as const;
+
+export async function getInbox(providerUserId: string) {
+  const [workerResponses, opportunityResponses] = await Promise.all([
+    prisma.jobApplication.findMany({
+      where: { job: { postedByUserId: providerUserId } },
+      include: { job: { select: INBOX_JOB }, applicant: { select: { id: true, name: true } } },
+      orderBy: { updatedAt: "desc" },
+      take: 50,
+    }),
+    prisma.jobApplication.findMany({
+      where: { applicantUserId: providerUserId },
+      include: { job: { select: INBOX_JOB } },
+      orderBy: { updatedAt: "desc" },
+      take: 50,
+    }),
+  ]);
+  return {
+    workerResponses: workerResponses.map((a) => ({
+      id: a.id, status: a.status, applicantName: a.applicant.name, applicantRole: a.applicantRole,
+      rateResponse: a.rateResponse, availabilityType: a.availabilityType, createdAt: a.createdAt, updatedAt: a.updatedAt, job: a.job,
+      viewedAt: a.viewedAt,
+      clarification: !!((a.applicationData ?? {}) as { clarificationQuestion?: string }).clarificationQuestion,
+    })),
+    opportunityResponses: opportunityResponses.map((a) => ({
+      id: a.id, status: a.status, createdAt: a.createdAt, updatedAt: a.updatedAt, job: a.job, viewedAt: a.viewedAt,
+    })),
+  };
+}
+
+// PR-MR02 — joining an existing Provider organisation needs that organisation's approval: the owner is notified and
+// adds the person as an administrator (or declines by ignoring). No access is granted by the request itself.
+export async function requestToJoin(requesterId: string, abn: string) {
+  const clean = abn.replace(/\s/g, "");
+  const owner = await prisma.providerProfile.findUnique({ where: { abn: clean }, select: { userId: true, businessName: true } });
+  if (!owner) throw new NotFoundError("No Provider is registered with that ABN.");
+  if (owner.userId === requesterId) throw new BadRequestError("That is your own organisation.");
+  const me = await prisma.user.findUnique({ where: { id: requesterId }, select: { name: true, email: true } });
+  const dup = await prisma.notification.findFirst({ where: { userId: owner.userId, type: "PROVIDER_JOIN_REQUEST", data: { path: ["requesterId"], equals: requesterId } }, select: { id: true } });
+  if (!dup) {
+    await notify.sendPushNotification(owner.userId, "Request to join your organisation",
+      `${me?.name ?? "Someone"} (${me?.email ?? "no email"}) asked to join ${owner.businessName ?? "your organisation"}. If you know them, add them as an Administrator on My Organisation.`,
+      { requesterId, email: me?.email ?? null }, "PROVIDER_JOIN_REQUEST");
+  }
+  return { requested: true };
 }

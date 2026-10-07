@@ -10,6 +10,7 @@ import type { UserRole } from "@prisma/client";
 
 
 const LISTING_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
+const RESTRICTED_VACANCY_CATEGORIES: string[] = ["SIL", "SDA", "SIL_SDA"];
 
 const LISTING_SELECT = {
   id: true,
@@ -24,6 +25,10 @@ const LISTING_SELECT = {
   serviceCategory: true,
   serviceMode: true,
   fundingTypes: true,
+  acceptingStatus: true,
+  serviceCategories: true,
+  daysAvailable: true,
+  responseExpectation: true,
   vacancyCategory: true,
   propertyType: true,
   vacancyCount: true,
@@ -31,6 +36,7 @@ const LISTING_SELECT = {
   suitableFor: true,
   fundingRoutes: true,
   urgency: true,
+  housingDetails: true,
   createdAt: true,
   updatedAt: true,
   isFeatured: true,
@@ -39,6 +45,16 @@ const LISTING_SELECT = {
   standardPaidAt: true,
   listingExpiresAt: true,
 } as const;
+
+// PR-CP01 — the headline answer (accepting new Participants) also feeds the Provider profile.
+const CAPACITY_BY_ACCEPTING = { YES: "OPEN", LIMITED: "LIMITED", NO: "FULL" } as const;
+async function syncProfileCapacity(providerUserId: string, accepting: "YES" | "LIMITED" | "NO" | undefined): Promise<void> {
+  if (!accepting) return;
+  await prisma.providerProfile.updateMany({
+    where: { userId: providerUserId },
+    data: { currentCapacityStatus: CAPACITY_BY_ACCEPTING[accepting] },
+  });
+}
 
 export async function createListing(providerUserId: string, activeRole: UserRole, input: CreateListingInput) {
   if (!(await subscriptionGated(providerUserId, activeRole))) {
@@ -53,21 +69,32 @@ export async function createListing(providerUserId: string, activeRole: UserRole
   // paid Provider Organisation plan; no per-tier cap.
 
   // acknowledgement is a form-only declaration — not persisted.
-  const { acknowledgement: _ack, ...data } = input;
+  const { acknowledgement: _ack, saveAsDraft, ...data } = input;
 
   // Pricing V2 §7.2 — a housing/vacancy listing is the fixed 30-day Standard
   // package; it expires automatically unless renewed. Service listings are not priced.
   const isHousing = data.listingCategory === "HOUSING";
   const now = new Date();
 
+  // Provider doc PR-HL03 — SIL/SDA listings are restricted: an unregistered Provider can save a draft
+  // but cannot publish. A draft carries no package, dates or payment.
+  const restricted = isHousing && RESTRICTED_VACANCY_CATEGORIES.includes(data.vacancyCategory ?? "");
+  const registered = restricted
+    ? !!(await prisma.providerProfile.findUnique({ where: { userId: providerUserId }, select: { ndisRegistered: true } }))?.ndisRegistered
+    : true;
+  const asDraft = isHousing && (!!saveAsDraft || !registered);
+
   const listing = await (prisma as any).providerListing.create({
     data: {
       providerUserId,
       ...data,
       fundingTypes:  data.fundingTypes ?? undefined,
+      serviceCategories: data.serviceCategories ?? undefined,
+      daysAvailable: data.daysAvailable ?? undefined,
       suitableFor:   data.suitableFor ?? undefined,
       fundingRoutes: data.fundingRoutes ?? undefined,
-      ...(isHousing
+      ...(asDraft ? { status: "DRAFT" } : {}),
+      ...(isHousing && !asDraft
         ? {
             standardPaidAt: now,
             listingExpiresAt: new Date(now.getTime() + LISTING_DURATION_MS),
@@ -77,6 +104,8 @@ export async function createListing(providerUserId: string, activeRole: UserRole
     },
     select: LISTING_SELECT,
   });
+  await syncProfileCapacity(providerUserId, data.acceptingStatus);
+  if (asDraft) return { ...listing, draft: true, registrationBlocked: !registered };
   return isHousing ? { ...listing, packagePriceAud: STANDARD_LISTING_PRICE_AUD } : listing;
 }
 
@@ -86,16 +115,37 @@ export async function updateListing(providerUserId: string, listingId: string, i
     throw new ApiError(404, "NOT_FOUND", "Listing not found");
   }
 
+  // Publishing a saved Home and Living draft re-runs the registration gate and starts the 30-day package.
+  let publishPackage = {};
+  if (existing.status === "DRAFT" && input.status === "ACTIVE" && existing.listingCategory === "HOUSING") {
+    if (RESTRICTED_VACANCY_CATEGORIES.includes(existing.vacancyCategory ?? "")) {
+      const reg = await prisma.providerProfile.findUnique({ where: { userId: providerUserId }, select: { ndisRegistered: true } });
+      if (!reg?.ndisRegistered) {
+        throw new ApiError(403, "NOT_ELIGIBLE", "SIL and SDA listings need a verified NDIS registration. Your draft is saved; publish it once your registration is verified.");
+      }
+    }
+    const now = new Date();
+    publishPackage = {
+      standardPaidAt: now,
+      listingExpiresAt: new Date(now.getTime() + LISTING_DURATION_MS),
+      packageReceiptRef: `DEV-${randomUUID().toUpperCase()}`,
+    };
+  }
+
   const updated = await (prisma as any).providerListing.update({
     where: { id: listingId },
     data: {
       ...input,
+      ...publishPackage,
       fundingTypes:  input.fundingTypes  ?? undefined,
+      serviceCategories: input.serviceCategories ?? undefined,
+      daysAvailable: input.daysAvailable ?? undefined,
       suitableFor:   input.suitableFor   ?? undefined,
       fundingRoutes: input.fundingRoutes ?? undefined,
     },
     select: LISTING_SELECT,
   });
+  await syncProfileCapacity(providerUserId, input.acceptingStatus);
 
   // Pricing V2 §7.3 item 46 — a Featured listing filled/withdrawn/closed drops
   // out of the queue, and the next one moves up automatically.
