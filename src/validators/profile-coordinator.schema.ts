@@ -37,7 +37,7 @@ const coordinatorProfileBaseSchema = z.object({
   // Step 4 -- Service Coverage
   serviceAreas:                      z.array(z.string()).optional(),
   serviceRadius:                     z.number().int().min(0).max(500).optional(),
-  serviceMode:                       z.enum(["IN_PERSON", "TELEHEALTH", "HYBRID"]).optional(),
+  serviceMode:                       z.enum(["IN_PERSON", "TELEHEALTH", "PHONE", "HYBRID"]).optional(),
   // Step 5 -- Availability & Capacity
   currentCapacityStatus:             z.string().max(80).optional(),
   availabilityType:                  z.enum(["BUSINESS_HOURS", "FLEXIBLE", "EMERGENCY_AVAILABLE"]).optional(),
