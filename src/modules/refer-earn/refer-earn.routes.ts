@@ -10,7 +10,7 @@ import { myReferrals } from "./refer-earn.service";
 const router = Router();
 router.use(requireAuth);
 
-router.get("/me", requireRole("PROVIDER"), asyncHandler(async (req: Request, res: Response) => {
+router.get("/me", requireRole("PROVIDER", "COORDINATOR"), asyncHandler(async (req: Request, res: Response) => {
   if (!req.user) throw new UnauthorizedError();
   success(res, await myReferrals(req.user.id));
 }));

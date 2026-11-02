@@ -60,6 +60,15 @@ export async function cancelSubscription(req: Request, res: Response): Promise<v
   success(res, { subscriptions });
 }
 
+// POST /subscriptions/add-on/:id/cancel — remove one add-on at the end of its paid period
+export async function cancelAddOn(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const role = req.activeRole;
+  if (!role) throw new UnauthorizedError("No active role");
+  const subscriptions = await svc.cancelMyAddOn(req.user.id, role as UserRole, String(req.params.id));
+  success(res, { subscriptions });
+}
+
 // GET /subscriptions/me/allowance — introductory-action usage for the active role
 export async function getIntroductoryAllowance(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();

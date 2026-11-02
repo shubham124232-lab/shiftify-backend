@@ -111,6 +111,22 @@ export async function cancelMySubscription(userId: string, role: UserRole) {
   return getMyActiveSubscriptions(userId);
 }
 
+// Cancel ONE add-on at the end of its paid period; the base plan and other add-ons are untouched.
+export async function cancelMyAddOn(userId: string, role: UserRole, subscriptionId: string) {
+  const sub = await (prisma as any).userSubscription.findFirst({
+    where: { id: subscriptionId, userId, ...activeNow(), cancelledAt: null, plan: { role, isAddOn: true } },
+    include: { plan: { select: { key: true } } },
+  });
+  if (!sub) throw new NotFoundError("No active add-on to remove");
+
+  const now = new Date();
+  await (prisma as any).userSubscription.update({
+    where: { id: sub.id },
+    data: { cancelledAt: now, expiresAt: currentPeriodEnd(sub.activatedAt, sub.plan.key, now) },
+  });
+  return getMyActiveSubscriptions(userId);
+}
+
 // ─── activateAccount ──────────────────────────────────────────────────────────
 
 export interface ActivateResult {

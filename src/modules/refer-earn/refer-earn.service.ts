@@ -69,11 +69,11 @@ function waitingReason(emailOrPhone: boolean): string {
 }
 
 export async function myReferrals(userId: string) {
-  // Eligible referrer: an active subscribed Provider organisation (free-action and pay-as-you-go accounts earn nothing).
+  // Eligible referrer: an active subscribed Provider organisation or Support Coordinator (free-action and pay-as-you-go accounts earn nothing).
   const now = new Date();
   const sub = await prisma.userSubscription.findFirst({
     where: {
-      userId, status: "ACTIVE", plan: { role: "PROVIDER", isAddOn: false, amountAud: { gt: 0 } },
+      userId, status: "ACTIVE", plan: { role: { in: ["PROVIDER", "COORDINATOR"] }, isAddOn: false, amountAud: { gt: 0 } },
       OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
     },
     orderBy: { activatedAt: "desc" },
