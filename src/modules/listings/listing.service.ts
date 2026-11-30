@@ -11,6 +11,8 @@ import type { UserRole } from "@prisma/client";
 
 const LISTING_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
 const RESTRICTED_VACANCY_CATEGORIES: string[] = ["SIL", "SDA", "SIL_SDA"];
+// The client demo has no registration block on SIL/SDA listings, so it is off unless this is set.
+export const sdaRegistrationBlockOn = () => process.env.ENABLE_SIL_SDA_REGISTRATION_BLOCK === "true";
 
 const LISTING_SELECT = {
   id: true,
@@ -97,7 +99,7 @@ export async function createListing(providerUserId: string, activeRole: UserRole
 
   // Provider doc PR-HL03 — SIL/SDA listings are restricted: an unregistered Provider can save a draft
   // but cannot publish. A draft carries no package, dates or payment.
-  const restricted = isHousing && RESTRICTED_VACANCY_CATEGORIES.includes(data.vacancyCategory ?? "");
+  const restricted = sdaRegistrationBlockOn() && isHousing && RESTRICTED_VACANCY_CATEGORIES.includes(data.vacancyCategory ?? "");
   const registered = restricted
     ? !!(await prisma.providerProfile.findUnique({ where: { userId: providerUserId }, select: { ndisRegistered: true } }))?.ndisRegistered
     : true;
@@ -138,7 +140,7 @@ export async function updateListing(providerUserId: string, listingId: string, i
   // Publishing a saved Home and Living draft re-runs the registration gate and starts the 30-day package.
   let publishPackage = {};
   if (existing.status === "DRAFT" && input.status === "ACTIVE" && existing.listingCategory === "HOUSING") {
-    if (RESTRICTED_VACANCY_CATEGORIES.includes(existing.vacancyCategory ?? "")) {
+    if (sdaRegistrationBlockOn() && RESTRICTED_VACANCY_CATEGORIES.includes(existing.vacancyCategory ?? "")) {
       const reg = await prisma.providerProfile.findUnique({ where: { userId: providerUserId }, select: { ndisRegistered: true } });
       if (!reg?.ndisRegistered) {
         throw new ApiError(403, "NOT_ELIGIBLE", "SIL and SDA listings need a verified NDIS registration. Your draft is saved; publish it once your registration is verified.");

@@ -26,7 +26,7 @@ export async function listMyListings(req: Request, res: Response) {
   }
 
   const listings = await svc.listMyListings(req.user.id, parsed.data);
-  return success(res, { listings });
+  return success(res, { listings, sdaRegistrationBlock: svc.sdaRegistrationBlockOn() });
 }
 
 export async function updateListing(req: Request, res: Response) {
