@@ -78,6 +78,18 @@ export async function postReferral(req: Request, res: Response): Promise<void> {
     urgency:           urgency ? String(urgency) : undefined,
     fundingType:       fundingType ? String(fundingType) : undefined,
     totalHours:        totalHours !== undefined ? Number(totalHours) : undefined,
+    ...(() => {
+      const b = req.body as Record<string, unknown>;
+      const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+      const arr = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string").slice(0, 40) : undefined);
+      return {
+        postcode: str(b.postcode), responseDeadline: str(b.responseDeadline), isRecurring: b.isRecurring === true,
+        recurrenceEnd: str(b.recurrenceEnd), recurrenceDays: arr(b.recurrenceDays), discovery: b.discovery === true,
+        supportType: str(b.supportType), tasks: arr(b.tasks),
+        requirements: b.requirements && typeof b.requirements === "object" && !Array.isArray(b.requirements) ? (b.requirements as Record<string, unknown>) : undefined,
+        visibility: str(b.visibility), adminNote: str(b.adminNote), declarations: b.declarations === true, asDraft: b.asDraft === true,
+      };
+    })(),
   });
   success(res, { job }, 201);
 }

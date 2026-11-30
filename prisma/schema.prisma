@@ -1790,6 +1790,33 @@ model Invoice {
 // Plan Manager discovery + connection (mutual accept, either side initiates)
 // ───────────────────────────────────────────────────────────────────────────
 
+// Plan Manager guide (5 Nov 2026): one case per Plan Manager and participant. Pending authority unlocks nothing;
+// the participant (or verified representative) approves the chosen permissions, and revocation removes access.
+model PmCase {
+  id                   String    @id @default(uuid())
+  planManagerUserId    String
+  participantUserId    String
+  preferredName        String?
+  area                 String?
+  fundingRoute         String?
+  authorisingRole      String?
+  authorisingPerson    String?
+  sourcingAuthority    Boolean   @default(false)
+  requestedPermissions Json      @default("[]")
+  approvedPermissions  Json      @default("[]")
+  permissionStatus     String    @default("PENDING") // PENDING | APPROVED | DECLINED | REVOKED
+  approvedAt           DateTime?
+  revokedAt            DateTime?
+  notes                Json      @default("[]")
+  files                Json      @default("[]")
+  archivedAt           DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  @@unique([planManagerUserId, participantUserId])
+  @@index([participantUserId])
+}
+
 model PlanManagerConnection {
   id                String             @id @default(uuid())
   planManagerUserId String
@@ -2450,4 +2477,119 @@ model TicketMessage {
   createdAt    DateTime @default(now())
 
   @@index([ticketId, createdAt])
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// Provider feature guide (5 Nov 2026) — "Final Provider referral and sales code rules".
+// Subscription payments, salesperson codes and commission, and Refer & Earn free-month rewards.
+// Billing is still the Phase 1 mock (no card is taken); these tables record what each payment
+// would be, so the rules can be tested end to end and Stripe can write to the same rows later.
+// ───────────────────────────────────────────────────────────────────────────
+
+// A salesperson's code. Gives the customer 50% off the first eligible monthly payment and earns
+// the salesperson 10% of the actual amount paid on that payment and each successful monthly renewal.
+model SalesCode {
+  id               String   @id @default(uuid())
+  code             String   @unique
+  salespersonName  String
+  salespersonEmail String?
+  active           Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+}
+
+// One row per subscription charge (first payment or monthly renewal). discountSource:
+// REFERRAL (peer code, 50% first payment) | SALES_CODE (50% first payment) | REFERRAL_REWARD (free month) | null.
+model SubscriptionPayment {
+  id             String    @id @default(uuid())
+  userId         String
+  subscriptionId String
+  planId         String
+  role           UserRole
+  kind           String    // FIRST | RENEWAL
+  listAmountAud  Decimal   @db.Decimal(10, 2)
+  discountAud    Decimal   @default(0) @db.Decimal(10, 2)
+  amountPaidAud  Decimal   @db.Decimal(10, 2)
+  discountSource String?
+  code           String?
+  salesCodeId    String?
+  referralId     String?
+  rewardId       String?
+  status         String    @default("SUCCEEDED") // SUCCEEDED | REFUNDED
+  periodStart    DateTime
+  periodEnd      DateTime
+  mockReceiptRef String?
+  refundedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  @@index([userId, createdAt])
+  @@index([subscriptionId, periodStart])
+  @@index([salesCodeId])
+}
+
+// Salesperson wallet entry. PENDING → AVAILABLE → PAID_OUT; REVERSED when the payment is refunded/reversed.
+model SalesCommission {
+  id          String    @id @default(uuid())
+  salesCodeId String
+  paymentId   String    @unique
+  amountAud   Decimal   @db.Decimal(10, 2)
+  status      String    @default("PENDING") // PENDING | AVAILABLE | PAID_OUT | REVERSED
+  availableAt DateTime?
+  paidOutAt   DateTime?
+  reversedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([salesCodeId, status])
+}
+
+// Refer & Earn: one free month per 10 qualifying registrations. UNLOCKED until it is applied to the
+// referrer's next monthly invoice (APPLIED). Campaign window / repeat limits are still open decisions,
+// so no one-reward or three-month cap is coded.
+model ReferralReward {
+  id             String    @id @default(uuid())
+  referrerUserId String
+  milestone      Int       // 1 = first 10 qualified, 2 = next 10, …
+  status         String    @default("UNLOCKED") // UNLOCKED | APPLIED
+  unlockedAt     DateTime  @default(now())
+  appliedAt      DateTime?
+  paymentId      String?
+
+  @@unique([referrerUserId, milestone])
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// SC feature guide (27 Oct 2026) — participant case workspace: preferences, private notes and file
+// metadata, visible only to the coordinator who holds authority for that participant. A filename is
+// not verified evidence; no document content is stored here.
+// ───────────────────────────────────────────────────────────────────────────
+model CoordinatorCase {
+  id                String   @id @default(uuid())
+  coordinatorUserId String
+  participantUserId String
+  preferences       String?
+  notes             Json     @default("[]") // [{ id, body, authorName, createdAt }]
+  files             Json     @default("[]") // [{ id, fileName, category, note, addedByName, createdAt }]
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([coordinatorUserId, participantUserId])
+}
+
+// Worker verification guide (30 Oct 2026) — the engaging party's recorded suitability review for one
+// individual worker (optionally for one request). The snapshot goes stale when a required check changes.
+// An acknowledgement does not perform a check or establish legal authority.
+model EngagementReview {
+  id               String   @id @default(uuid())
+  reviewerUserId   String
+  reviewerRole     UserRole
+  workerUserId     String
+  jobId            String?
+  engagingParty    String
+  acknowledged     Boolean  @default(true)
+  checksSnapshot   Json
+  snapshotHash     String
+  createdAt        DateTime @default(now())
+
+  @@index([reviewerUserId, workerUserId])
+  @@index([jobId])
 }

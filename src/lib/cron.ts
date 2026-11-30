@@ -4,8 +4,9 @@
 import { prisma } from "./prisma";
 import { notify } from "./notify";
 import type { Prisma, UserRole } from "@prisma/client";
-import { publishJob } from "../modules/jobs/job.service";
-import { hasActiveAddOn } from "../modules/subscriptions/subscription.service";
+import { publishJob, expireStaleOffers } from "../modules/jobs/job.service";
+import { hasWorkerBasic } from "../modules/subscriptions/subscription.service";
+import { runMockRenewals } from "../modules/subscriptions/billing-offers.service";
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -45,7 +46,7 @@ async function startScheduledAvailableNow(): Promise<void> {
       if (!st.startsAt || new Date(st.startsAt) > now) continue;
       const settings = { ...st, scheduledPending: false } as Prisma.InputJsonObject;
       const stillWanted = !st.paused && (!w.availableNowUntil || w.availableNowUntil > now)
-        && await hasActiveAddOn(w.userId, "SUPPORT_WORKER", "WORKER_AVAILABLE_NOW");
+        && await hasWorkerBasic(w.userId);
       await prisma.workerProfile.update({
         where: { userId: w.userId },
         data: stillWanted
@@ -77,8 +78,7 @@ async function clearExpiredAvailableNow(): Promise<void> {
       },
       data: { isAvailableNow: false, availableNowSetAt: null, availableNowUntil: null },
     });
-    // Pricing V2 §3.5 — Available Now is a paid add-on; once it lapses (cancelled and
-    // past its paid-through date) the badge must not stay on.
+    // Support Worker guide (5 Nov 2026): Available Now is included in Basic; when Basic ends it switches off.
     const lapsed = await prisma.workerProfile.updateMany({
       where: {
         isAvailableNow: true,
@@ -87,14 +87,14 @@ async function clearExpiredAvailableNow(): Promise<void> {
             none: {
               status: "ACTIVE",
               OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
-              plan: { key: { startsWith: "WORKER_AVAILABLE_NOW" } },
+              plan: { key: { startsWith: "WORKER_BASIC" } },
             },
           },
         },
       },
       data: { isAvailableNow: false, availableNowSetAt: null, availableNowUntil: null },
     });
-    if (lapsed.count > 0) console.log(`[cron] Cleared "Available Now" for ${lapsed.count} worker(s) without the add-on`);
+    if (lapsed.count > 0) console.log(`[cron] Cleared "Available Now" for ${lapsed.count} worker(s) without active Basic`);
     if (result.count > 0) {
       console.log(`[cron] Cleared "Available Now" for ${result.count} worker(s)`);
     }
@@ -187,13 +187,17 @@ async function alreadyReminded(userId: string, key: string): Promise<boolean> {
   return !!hit;
 }
 
+// Hidden 2026-11-30: document and Provider insurance expiry reminders are off (code kept).
+// Vacancy listing reminders below stay on.
+const DOCUMENT_EXPIRY_REMINDERS_ENABLED: boolean = false;
+
 async function remindProviderExpiries(): Promise<void> {
   try {
     const soon = new Date(Date.now() + 30 * 24 * HOUR_MS);
     const now = new Date();
-    const profiles = await prisma.providerProfile.findMany({
+    const profiles = DOCUMENT_EXPIRY_REMINDERS_ENABLED ? await prisma.providerProfile.findMany({
       select: { userId: true, publicLiabilityExpiryDate: true, professionalIndemnityExpiryDate: true, workersCompExpiryDate: true },
-    });
+    }) : [];
     for (const p of profiles) {
       const items: [string, Date | null][] = [
         ["public liability insurance", p.publicLiabilityExpiryDate],
@@ -209,10 +213,10 @@ async function remindProviderExpiries(): Promise<void> {
           `Your ${label} ${expired ? "expired" : "expires"} on ${when.toLocaleDateString("en-AU")}.`, { key }, "DOCUMENT_EXPIRING");
       }
     }
-    const docs = await prisma.document.findMany({
+    const docs = DOCUMENT_EXPIRY_REMINDERS_ENABLED ? await prisma.document.findMany({
       where: { expiryDate: { lte: soon }, user: { OR: [{ providerProfile: { isNot: null } }, { parentUserId: { not: null } }] } },
       select: { id: true, docType: true, expiryDate: true, user: { select: { id: true, name: true, parentUserId: true } } },
-    });
+    }) : [];
     for (const d of docs) {
       const owner = d.user.parentUserId ?? d.user.id;
       const key = `doc:${d.id}`;
@@ -318,6 +322,27 @@ async function closeUnfilledFastRequests(): Promise<void> {
 
 // ─── Bootstrap ───────────────────────────────────────────────────────────────
 
+// Mock monthly renewals (Phase 1 stand-in for Stripe renewals): free months and sales commission on renewals.
+async function processMockRenewals(): Promise<void> {
+  try {
+    const r = await runMockRenewals();
+    if (r.renewals > 0) console.log(`[cron] Mock renewals: ${r.renewals} (free months ${r.freeMonths}, commissions ${r.commissions})`);
+  } catch (err) {
+    console.error("[cron] processMockRenewals error:", err);
+  }
+}
+
+// ─── Offer expiry (client demos, 18 Nov 2026) ─────────────────────────────────
+// Unanswered offers past their timing-band deadline go back to the poster so they can offer to someone else.
+async function expireOffers(): Promise<void> {
+  try {
+    const n = await expireStaleOffers();
+    if (n > 0) console.log(`[cron] Expired ${n} unanswered offer(s)`);
+  } catch (err) {
+    console.error("[cron] expireOffers error:", err);
+  }
+}
+
 export function startCronJobs(): void {
   // Off by default: the polling jobs keep the Neon compute awake 24/7. Set ENABLE_CRON=true on live.
   if (process.env.ENABLE_CRON !== "true") {
@@ -344,5 +369,9 @@ export function startCronJobs(): void {
   setInterval(() => void publishScheduledRequests(), 60 * 1000);
   void closeUnfilledFastRequests();
   setInterval(() => void closeUnfilledFastRequests(), 10 * 60 * 1000);
+  void expireOffers();
+  setInterval(() => void expireOffers(), 5 * 60 * 1000);
+  void processMockRenewals();
+  setInterval(() => void processMockRenewals(), HOUR_MS);
   console.log("[cron] Background jobs started (guest expiry + available-now clear + featured-shift/listing expiry: every 1h)");
 }

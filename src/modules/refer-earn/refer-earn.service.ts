@@ -1,6 +1,7 @@
 import { randomBytes } from "crypto";
 import { prisma } from "../../lib/prisma";
 import { getProfileProgress } from "../profiles/profile.service";
+import { syncReferralRewards, nextRenewalDate } from "../subscriptions/billing-offers.service";
 
 export const REFERRAL_TARGET = 10;
 const COUNTED_ROLES = ["PROVIDER", "SUPPORT_WORKER", "COORDINATOR"] as const;
@@ -69,11 +70,12 @@ function waitingReason(emailOrPhone: boolean): string {
 }
 
 export async function myReferrals(userId: string) {
-  // Eligible referrer: an active subscribed Provider organisation or Support Coordinator (free-action and pay-as-you-go accounts earn nothing).
+  // Eligible referrer: an active subscribed Provider organisation, Support Coordinator or independent Support Worker on Basic
+  // (Support Worker guide, 5 Nov 2026). Free-action, pay-as-you-go and Provider-managed accounts earn nothing.
   const now = new Date();
   const sub = await prisma.userSubscription.findFirst({
     where: {
-      userId, status: "ACTIVE", plan: { role: { in: ["PROVIDER", "COORDINATOR"] }, isAddOn: false, amountAud: { gt: 0 } },
+      userId, status: "ACTIVE", plan: { role: { in: ["PROVIDER", "COORDINATOR", "SUPPORT_WORKER"] }, isAddOn: false, amountAud: { gt: 0 } },
       OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
     },
     orderBy: { activatedAt: "desc" },
@@ -92,6 +94,10 @@ export async function myReferrals(userId: string) {
   });
   const byId = new Map(people.map((p) => [p.id, p]));
   const qualified = rows.filter((r) => r.status === "QUALIFIED").length;
+  const rewards = await syncReferralRewards(userId, qualified, eligible, REFERRAL_TARGET);
+  const nextFree = rewards.find((r) => r.status === "UNLOCKED") ?? null;
+  const renewal = await nextRenewalDate(userId);
+  const annual = !!sub?.plan.key.endsWith("_ANNUAL");
 
   return {
     eligible,
@@ -99,9 +105,13 @@ export async function myReferrals(userId: string) {
     code,
     target: REFERRAL_TARGET,
     qualified,
-    rewardUnlocked: eligible && qualified >= REFERRAL_TARGET,
+    // Progress toward the NEXT free month (one per 10 qualifying registrations; the counter carries on past 10).
+    progress: qualified % REFERRAL_TARGET,
+    rewardUnlocked: !!nextFree,
     // The free month covers the next monthly invoice after the current paid period.
-    rewardCovers: eligible && qualified >= REFERRAL_TARGET ? (sub?.expiresAt ?? null) : null,
+    rewardCovers: nextFree ? renewal : null,
+    rewardNote: nextFree && annual ? "Free-month handling for annual subscribers is still being finalised; your reward is saved." : null,
+    rewards: rewards.map((r) => ({ milestone: r.milestone, status: r.status, unlockedAt: r.unlockedAt, appliedAt: r.appliedAt })),
     referrals: rows.map((r) => {
       const person = byId.get(r.referredUserId);
       const role = person?.roles.map((x) => x.role as string).find((x) => (COUNTED_ROLES as readonly string[]).includes(x));

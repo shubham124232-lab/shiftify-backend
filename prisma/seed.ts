@@ -42,9 +42,9 @@ async function main() {
   const plans = [
   // Pricing V2 (20 Aug 2026) §2/§3 — names, prices and inclusions follow V2 exactly.
   { key: "WORKER_FREE",          role: "SUPPORT_WORKER" as const, name: "Worker — Free",            amountAud: 0,     isAddOn: false, features: ["Profile, visibility and shift browsing", "10 once-only introductory Connect actions (no expiry)", "Receive invitations and message existing connections"] },
-  { key: "WORKER_BASIC",         role: "SUPPORT_WORKER" as const, name: "Shiftify Basic",           amountAud: 49.99, isAddOn: false, features: ["Unlimited eligible Connect actions", "Messaging and general availability", "Eligible invitation responses", "Direct Connect access"] },
-  { key: "WORKER_BASIC_ANNUAL",  role: "SUPPORT_WORKER" as const, name: "Shiftify Basic (Annual)",  amountAud: 389.92, isAddOn: false, features: ["Unlimited eligible Connect actions", "Messaging and general availability", "Eligible invitation responses", "Direct Connect access", "Billed annually — 35% discount"] },
-  { key: "WORKER_AVAILABLE_NOW", role: "SUPPORT_WORKER" as const, name: "Available Now add-on",     amountAud: 24.99, isAddOn: true,  features: ["Available Now status", "Increased urgent visibility", "Relevant Rapid, Urgent, Last-Minute and replacement alerts", "Requires Shiftify Basic"] },
+  { key: "WORKER_BASIC",         role: "SUPPORT_WORKER" as const, name: "Shiftify Basic",           amountAud: 49.99, isAddOn: false, features: ["Unlimited eligible Connect actions", "My Schedule and Available Now", "Profile discovery and matching notifications", "Messaging and relevant notifications", "Direct Connect access"] },
+  { key: "WORKER_BASIC_ANNUAL",  role: "SUPPORT_WORKER" as const, name: "Shiftify Basic (Annual)",  amountAud: 389.92, isAddOn: false, features: ["Unlimited eligible Connect actions", "My Schedule and Available Now", "Profile discovery and matching notifications", "Messaging and relevant notifications", "Direct Connect access", "Billed annually — 35% discount"] },
+  // Worker guide (5 Nov 2026): Available Now is included in Basic — the old $24.99 add-on is no longer seeded.
   { key: "COORDINATOR_FREE",     role: "COORDINATOR"    as const, name: "Coordinator — Free",       amountAud: 0,     isAddOn: false, features: ["Professional profile and platform visibility", "10 once-only introductory actions (no expiry)", "Receive participant enquiries"] },
   { key: "COORDINATOR_BASIC",    role: "COORDINATOR"    as const, name: "Shiftify Pro",             amountAud: 49.99, isAddOn: false, features: ["Unlimited support-request posts", "Multiple-participant workspace", "Request and response management", "Messaging and core business tools"] },
   // Annual billing for the same Pro tier — 35% off the $49.99/mo x 12 rate (V2 §3.6).
@@ -58,7 +58,7 @@ async function main() {
   { key: "PROVIDER_FREE",        role: "PROVIDER"       as const, name: "Provider — Free",          amountAud: 0,     isAddOn: false, features: ["10 once-only introductory Provider actions (no expiry)", "Provider profile, notifications and history"] },
   // The legacy per-listing Provider plans (Basic/Growth/Speed) were removed from the seed (Provider journey
   // 2 Oct 2026 §1). Existing database rows are left untouched so old UserSubscription links still resolve.
-  { key: "PLAN_MANAGER_BASIC",   role: "PLAN_MANAGER"   as const, name: "Plan Manager — Basic",     amountAud: 19.99, isAddOn: false, features: ["Manage up to 50 participant plans", "Budget tracking & reporting", "Claim submission tools", "Priority support"] },
+  { key: "PLAN_MANAGER_BASIC",   role: "PLAN_MANAGER"   as const, name: "Plan Manager — Basic",     amountAud: 19.99, isAddOn: false, features: ["Unlimited genuine connections and authorised sourcing", "Connected-user activity", "Professional network", "Referral review and messages", "Administration tracking"] },
   // Provider organisation tiers (Pricing V2 §4/§5) — Branch/Administrator/Team
   // Member capacity. These are now the ONLY active Provider base plans.
   { key: "PROVIDER_ORG_STARTER", role: "PROVIDER" as const, name: "Starter", amountAud: 99.99,  isAddOn: false, features: ["2 Administrators", "10 Team Members", "2 Branches"], maxAdministrators: 2,  maxTeamMembers: 10,  maxBranches: 2 },
@@ -248,6 +248,7 @@ async function main() {
   });
   console.log(`  ✓ worker: ${worker.email}`);
   await activateSubscription(worker.id, "WORKER_FREE"); // needed to apply to jobs
+  await prisma.user.update({ where: { id: worker.id }, data: { referralCode: "SW-ALEX01" } }).catch(() => undefined); // SC guide demo code
   await seedRequiredDocs(worker.id, "SUPPORT_WORKER");
 
   // PROVIDER
@@ -300,6 +301,14 @@ async function main() {
   });
   console.log(`  ✓ provider: ${provider.email}`);
   await activateSubscription(provider.id, "PROVIDER_ORG_STARTER"); // no free tier — gated without this
+  // Provider guide demo codes: peer referral code PRO-CARE01 (this Provider) and sales code SALES10.
+  await prisma.user.update({ where: { id: provider.id }, data: { referralCode: "PRO-CARE01" } }).catch(() => undefined);
+  await prisma.salesCode.upsert({
+    where:  { code: "SALES10" },
+    update: {},
+    create: { code: "SALES10", salespersonName: "Demo Salesperson", salespersonEmail: "sales@shiftify.local" },
+  });
+  console.log("  ✓ demo codes: referral PRO-CARE01, sales SALES10");
   await seedRequiredDocs(provider.id, "PROVIDER");
 
   // Provider's worker — a MANAGED account: logs in by username, no email/phone, parent-owned.
@@ -388,6 +397,13 @@ async function main() {
   });
   console.log(`  ✓ coordinator: ${coordinator.email}`);
   await activateSubscription(coordinator.id, "COORDINATOR_FREE"); // job posting is gated on this
+  // SC guide demo codes: this coordinator's referral code SC-HARBOUR01 and a second sales code ALI10.
+  await prisma.user.update({ where: { id: coordinator.id }, data: { referralCode: "SC-HARBOUR01" } }).catch(() => undefined);
+  await prisma.salesCode.upsert({
+    where:  { code: "ALI10" },
+    update: {},
+    create: { code: "ALI10", salespersonName: "Ali (demo salesperson)" },
+  });
   await seedRequiredDocs(coordinator.id, "COORDINATOR");
 
   // PLAN_MANAGER

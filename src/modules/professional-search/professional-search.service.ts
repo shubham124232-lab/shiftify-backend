@@ -135,7 +135,8 @@ function computeProviderFitSummary(
   return { met, missing };
 }
 
-async function requireGrowthAddOn(userId: string) {
+// Kept for the expanded-network features Growth unlocks; ordinary search no longer calls it.
+export async function requireGrowthAddOn(userId: string) {
   if (!(await hasActiveAddOn(userId, "COORDINATOR", GROWTH_ADD_ON_KEY))) {
     throw new ApiError(
       403,
@@ -167,7 +168,11 @@ async function loadParticipantContext(coordinatorUserId: string, forParticipantU
 // ─── SC-F01-04 — search ──────────────────────────────────────────────────────
 
 export async function searchProfessionals(userId: string, filters: ProfessionalSearchFiltersInput, viewerRole?: UserRole) {
-  await requireGrowthAddOn(userId);
+  // SC feature guide (27 Oct 2026): finding workers and Providers is core; Growth adds Direct Invite and expanded network.
+  // The Available Now filter is a Speed add-on feature (requires Pro); ordinary matching stays available without it.
+  if (filters.rapidAvailability && (viewerRole ?? "COORDINATOR") === "COORDINATOR" && !(await hasActiveAddOn(userId, "COORDINATOR", "COORDINATOR_SPEED"))) {
+    throw new ApiError(403, "SUBSCRIPTION_REQUIRED", "Available Now filtering is part of the Speed add-on, which requires Pro. Ordinary search stays available.");
+  }
 
   const participant = filters.forParticipantUserId
     ? await loadParticipantContext(userId, filters.forParticipantUserId)
@@ -336,7 +341,6 @@ async function searchProviders(
 // ─── SC-F05 — full profile view ─────────────────────────────────────────────
 
 export async function getProfessionalProfile(viewerUserId: string, professionalUserId: string) {
-  await requireGrowthAddOn(viewerUserId);
 
   const user = await prisma.user.findUnique({
     where: { id: professionalUserId },

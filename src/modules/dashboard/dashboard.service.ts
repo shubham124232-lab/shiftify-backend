@@ -32,7 +32,8 @@ export async function getSummary(userId: string, activeRole: UserRole) {
 function upcomingWhere(now: Date) {
   return {
     OR: [
-      { status: "ASSIGNED" as const, scheduledStartAt: { gte: now } },
+      // 3-step flow: an offer that hasn't been accepted yet isn't upcoming work.
+      { status: "ASSIGNED" as const, scheduledStartAt: { gte: now }, workerConfirmedAt: { not: null } },
       { status: "IN_PROGRESS" as const },
     ],
   };
@@ -335,8 +336,10 @@ async function providerDashboard(userId: string) {
     job: { postedByUserId: userId },
     status: { notIn: ["WITHDRAWN", "DECLINED", "REQUEST_FILLED"] as ("WITHDRAWN" | "DECLINED" | "REQUEST_FILLED")[] },
   };
-  const awaitingAllocation = { selectedApplicantUserId: userId, status: "ASSIGNED" as const, assignedWorkerUserId: null };
-  const active = { AND: [{ selectedApplicantUserId: userId }, upcomingWhere(now)] };
+  // Legacy only: bookings confirmed before the Provider had to choose its employee on acceptance.
+  const awaitingAllocation = { selectedApplicantUserId: userId, status: "ASSIGNED" as const, assignedWorkerUserId: null, workerConfirmedAt: { not: null } };
+  // Upcoming work: shifts this Provider was booked for, and its own staffing requests that a worker has filled.
+  const active = { AND: [{ OR: [{ selectedApplicantUserId: userId }, { postedByUserId: userId }] }, upcomingWhere(now)] };
 
   const [
     workerResponses,
@@ -375,11 +378,12 @@ async function providerDashboard(userId: string) {
     prisma.jobApplication.count({ where: { job: { postedByUserId: userId }, status: "INTERESTED" } }),
     prisma.jobApplication.count({ where: { job: { postedByUserId: userId }, status: "SHORTLISTED" } }),
     prisma.supportRequest.findMany({ where: { postedByUserId: userId, status: "OPEN" }, select: JOB_SUMMARY, orderBy: { createdAt: "desc" }, take: 5 }),
-    prisma.supportRequest.count({ where: { postedByUserId: userId, status: "OPEN" } }),
+    // A live request whose start has passed is expired, not open (the dashboard board lists the same set).
+    prisma.supportRequest.count({ where: { postedByUserId: userId, status: "OPEN", scheduledStartAt: { gt: now } } }),
     prisma.supportRequest.count({ where: { postedByUserId: userId, applications: { some: { status: incoming.status } } } }),
     prisma.jobApplication.findMany({ where: { applicantUserId: userId, status: "INTERESTED" }, include: { job: { select: JOB_SUMMARY } }, orderBy: { createdAt: "desc" }, take: 5 }),
     prisma.jobApplication.count({ where: { applicantUserId: userId, status: "INTERESTED" } }),
-    prisma.supportRequest.findMany({ where: active, select: { ...JOB_SUMMARY, selectedApplicant: { select: { name: true } } }, orderBy: { scheduledStartAt: "asc" }, take: 5 }),
+    prisma.supportRequest.findMany({ where: active, select: { ...JOB_SUMMARY, selectedApplicant: { select: { name: true } }, assignedWorker: { select: { name: true } } }, orderBy: { scheduledStartAt: "asc" }, take: 5 }),
     prisma.supportRequest.findMany({ where: awaitingAllocation, select: JOB_SUMMARY, orderBy: { scheduledStartAt: "asc" }, take: 5 }),
     prisma.supportRequest.count({ where: awaitingAllocation }),
     prisma.supportRequest.count({ where: { selectedApplicantUserId: userId, status: { in: ["CONFIRMED", "COMPLETED"] } } }),
@@ -450,13 +454,20 @@ async function providerDashboard(userId: string) {
     })),
   ].sort((a, b) => b.at.getTime() - a.at.getTime()).slice(0, 6);
 
+  // 3-step flow (18 Nov 2026): offers sent to this Provider that it still has to accept (choosing an employee).
+  const offersToAnswer = await prisma.supportRequest.count({ where: { selectedApplicantUserId: userId, status: "ASSIGNED", workerConfirmedAt: null } });
+
   // PR-D03 — insurance (30 days) and Home and Living listing (14 days) expiries needing attention.
   const soon = new Date(now.getTime() + 30 * 86400000);
   const expiringSoon: { label: string; date: Date }[] = [];
   const addIfSoon = (label: string, date: Date | null | undefined) => { if (date && date <= soon) expiringSoon.push({ label, date }); };
-  addIfSoon("Public liability insurance", expiryProfile?.publicLiabilityExpiryDate);
-  addIfSoon("Professional indemnity insurance", expiryProfile?.professionalIndemnityExpiryDate);
-  addIfSoon("Workers compensation insurance", expiryProfile?.workersCompExpiryDate);
+  // Insurance reminders hidden 2026-11-30 (code kept); listing expiries stay.
+  const insuranceRemindersEnabled: boolean = false;
+  if (insuranceRemindersEnabled) {
+    addIfSoon("Public liability insurance", expiryProfile?.publicLiabilityExpiryDate);
+    addIfSoon("Professional indemnity insurance", expiryProfile?.professionalIndemnityExpiryDate);
+    addIfSoon("Workers compensation insurance", expiryProfile?.workersCompExpiryDate);
+  }
   for (const l of expiringListings) addIfSoon(`Listing: ${l.title}`, l.listingExpiresAt);
 
   return {
@@ -494,6 +505,7 @@ async function providerDashboard(userId: string) {
     // Provider demo — Service pipeline strip, Relevant opportunities and Recent activity cards.
     pipeline: {
       awaitingAcceptance: outgoingPendingCount,
+      offersToAnswer,
       awaitingIntake:     unassignedCount,
       startConfirmed:     confirmedIntakesCount,
     },

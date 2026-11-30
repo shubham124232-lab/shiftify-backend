@@ -7,7 +7,9 @@ import {
   ApiError,
 } from "../../lib/errors";
 import { subscriptionGated } from "../subscriptions/subscription.service";
+import { requirePmPermission } from "./pm-workspace.service";
 import type { UserRole, JobCategory, JobUrgency, FundingType } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import type {
   CreatePmConnectionInput,
   RespondPmConnectionInput,
@@ -143,6 +145,26 @@ export interface PostReferralInput {
   urgency?:          string;
   fundingType?:      string;
   totalHours?:       number;
+  // Plan Manager guide (5 Nov 2026) — nine-step referral fields.
+  postcode?:          string;
+  responseDeadline?:  string;
+  isRecurring?:       boolean;
+  recurrenceEnd?:     string;
+  recurrenceDays?:    string[];
+  discovery?:         boolean;
+  supportType?:       string;
+  tasks?:             string[];
+  requirements?:      Record<string, unknown>;
+  visibility?:        string;
+  adminNote?:         string;
+  declarations?:      boolean;
+  asDraft?:           boolean;
+}
+
+// Scheduled urgency bands from the start time (never changed by any paid feature).
+function bandFor(start: Date): JobUrgency {
+  const h = (start.getTime() - Date.now()) / 3600000;
+  return (h <= 2 ? "RAPID" : h <= 6 ? "URGENT" : h <= 48 ? "LAST_MINUTE" : "ROUTINE") as JobUrgency;
 }
 
 export async function postReferral(
@@ -165,6 +187,27 @@ export async function postReferral(
   if (!conn || conn.status !== "ACCEPTED") {
     throw new BadRequestError("Participant is not linked to this plan manager");
   }
+  const asDraft = !!input.asDraft;
+  const start = new Date(input.scheduledStartAt);
+  const end = new Date(input.scheduledEndAt);
+  if (isNaN(start.getTime()) || isNaN(end.getTime()) || end <= start) throw new BadRequestError("Choose a valid start and a later end.");
+  const deadline = input.responseDeadline ? new Date(input.responseDeadline) : null;
+  if (!asDraft) {
+    // Plan Manager guide (5 Nov 2026): publish only under current participant authority and an active Basic plan.
+    if (!(await subscriptionGated(planManagerUserId, "PLAN_MANAGER"))) {
+      throw new ApiError(403, "SUBSCRIPTION_REQUIRED", "Publishing a referral needs an active Basic membership. Save it as a draft — your details are kept.");
+    }
+    await requirePmPermission(planManagerUserId, input.participantUserId, "SOURCE");
+    if (start <= new Date()) throw new BadRequestError("The start time must be in the future.");
+    if (!deadline || isNaN(deadline.getTime()) || deadline <= new Date() || deadline >= start) throw new BadRequestError("Set a future response deadline before the start time.");
+    if (input.isRecurring && input.recurrenceEnd && new Date(input.recurrenceEnd) <= start) throw new BadRequestError("The recurrence end date must be after the first start.");
+    if (input.isRecurring && !input.recurrenceEnd) throw new BadRequestError("Add an end date for the recurring referral.");
+    const req = input.requirements ?? {};
+    if (req.ageGroup === "CHILD" && !req.childScreening) throw new BadRequestError("Working with children screening is required for a child participant.");
+    if (!input.visibility) throw new BadRequestError("Choose who can see this referral.");
+    if (!input.declarations) throw new BadRequestError("Confirm the sharing declarations before publishing.");
+  }
+  const visibility = ["ALL", "PROVIDERS_ONLY", "WORKERS_ONLY", "VERIFIED"].includes(input.visibility ?? "") ? input.visibility! : "ALL";
 
   return prisma.supportRequest.create({
     data: {
@@ -173,15 +216,22 @@ export async function postReferral(
       title:                input.title,
       description:          input.description,
       category:             input.category as JobCategory,
-      urgency:              (input.urgency ?? "ROUTINE") as JobUrgency,
-      status:               "OPEN",
+      urgency:              bandFor(start),
+      status:               asDraft ? "DRAFT" : "OPEN",
       suburb:               input.suburb,
       state:                input.state,
       scheduledStartAt:     new Date(input.scheduledStartAt),
       scheduledEndAt:       new Date(input.scheduledEndAt),
       totalHours:           input.totalHours ?? null,
       fundingType:          input.fundingType ? (input.fundingType as FundingType) : null,
-      visibilityTarget:     "ALL",
+      visibilityTarget:     visibility,
+      postcode:             input.postcode?.trim() || null,
+      applicationDeadlineAt: deadline && !isNaN(deadline.getTime()) ? deadline : null,
+      isRecurring:          !!input.isRecurring,
+      recurrencePattern:    input.isRecurring ? ({ days: input.recurrenceDays ?? [], endDate: input.recurrenceEnd ?? null } as Prisma.InputJsonValue) : undefined,
+      selectedTasks:        input.tasks?.length ? (input.tasks as Prisma.InputJsonValue) : undefined,
+      workerPreferences:    ({ ...(input.requirements ?? {}), supportType: input.supportType ?? null, discovery: !!input.discovery } as Prisma.InputJsonValue),
+      internalNote:         input.adminNote?.trim() || null,
     },
     select: {
       id:               true,
@@ -334,7 +384,8 @@ export async function browseLoadBoard(
   const { page, limit } = params;
   const skip = (page - 1) * limit;
 
-  const where: Record<string, unknown> = { status: "OPEN" };
+  // Shared summaries only: requests visible to connected professionals (no invite-only, internal or paused records).
+  const where: Record<string, unknown> = { status: "OPEN", OR: [{ visibilityTarget: "ALL" }, { visibilityTarget: "VERIFIED" }, { visibilityTarget: "PROVIDERS_ONLY" }, { visibilityTarget: null }] };
   if (params.category) where.category = params.category;
   if (params.urgency)  where.urgency  = params.urgency;
   if (params.suburb) {
@@ -369,10 +420,11 @@ export async function browseLoadBoard(
   ]);
 
   const clientIdSet = new Set(clientIds);
-  const tagged = requests.map((r) => ({
-    ...r,
-    isLinkedParticipant: r.forParticipant ? clientIdSet.has(r.forParticipant.id) : false,
-  }));
+  // Public summaries exclude full names: a participant is named only when they are this Plan Manager's linked participant.
+  const tagged = requests.map((r) => {
+    const linked = r.forParticipant ? clientIdSet.has(r.forParticipant.id) : false;
+    return { ...r, forParticipant: linked ? r.forParticipant : null, isLinkedParticipant: linked };
+  });
 
   return { requests: tagged, total, page, limit };
 }
@@ -423,6 +475,10 @@ export async function respondToConnection(
   }
   if (conn.status !== "PENDING") {
     throw new BadRequestError("Connection is already " + conn.status.toLowerCase());
+  }
+  // Nobody approves their own request: a Plan Manager-initiated connection is answered by the participant.
+  if (input.action === "ACCEPT" && ((isPm && conn.initiatedBy === "PLAN_MANAGER") || (isClient && conn.initiatedBy === "CLIENT"))) {
+    throw new ForbiddenError("The other party has to accept this connection request.");
   }
 
   // PM has no free tier — accepting a connection requires an active subscription.

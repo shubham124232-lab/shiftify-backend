@@ -4,6 +4,7 @@ import { NotFoundError, ForbiddenError, ConflictError, BadRequestError } from ".
 import { notify } from "../../lib/notify";
 import { computeApplicationScore } from "../jobs/job-scoring";
 import { getCapacitySummary } from "../provider-org/provider-org.service";
+import { hasActiveAddOn } from "../subscriptions/subscription.service";
 import type { UserRole } from "@prisma/client";
 import type { CreateJobInviteInput, RespondJobInviteInput } from "../../validators/job-invite.schema";
 
@@ -13,9 +14,10 @@ const INCLUDE = {
   job:         { select: { id: true, title: true, status: true, postedByUserId: true, urgency: true, category: true, suburb: true, state: true, scheduledStartAt: true, totalHours: true, budgetPerHour: true, isRecurring: true, applicationDeadlineAt: true } },
 } as const;
 
-// A Provider's Direct Connect invite is included in a paid Provider plan (recorded as $0.00). Without a paid plan it is a
-// conditional $9.99 charge, only taken if the worker accepts. A Coordinator's SC-F01-06 invite is free.
-const PROVIDER_DIRECT_CONNECT_PRICE_AUD = 9.99;
+// Provider feature guide (5 Nov 2026): Direct Connect is included in every paid Provider plan, with no connection fee,
+// checkout or action deduction (recorded as $0.00 so the row still reads as a Provider Direct Connect). Free and
+// Pay-as-you-go Providers must subscribe to initiate it. It always starts from an active external staffing request.
+// A Coordinator's SC-F01-06 invite and a Participant's invite are free and unchanged.
 
 // ─── Poster invites one specific worker/provider to their job (free for a ─────
 // Coordinator's SC-F01-06 invite, paid for a Provider's Direct Connect, §9).
@@ -38,6 +40,9 @@ export async function createInvite(
     throw new ForbiddenError("Only the poster can invite someone to this job");
   }
   if (job.status !== "OPEN") throw new BadRequestError("This request is no longer open for invitations");
+  if (activeRole === "PROVIDER" && job.scheduledStartAt && job.scheduledStartAt.getTime() <= Date.now()) {
+    throw new BadRequestError("Direct Connect needs an active external staffing request that has not started yet");
+  }
 
   const invited = await prisma.user.findUnique({
     where: { id: input.invitedUserId },
@@ -47,9 +52,17 @@ export async function createInvite(
     throw new NotFoundError("That user isn't a support worker or provider");
   }
 
+  // SC feature guide (27 Oct 2026): a Coordinator's Direct Invite needs active Pro + Growth; no per-invitation fee.
+  if (activeRole === "COORDINATOR" && !(await hasActiveAddOn(invitedByUserId, "COORDINATOR", "COORDINATOR_GROWTH"))) {
+    throw new ForbiddenError("Direct Invite needs active Pro and the Growth add-on. It isn't available with free posts or a Shift Pass.");
+  }
+
   let amountAud: number | null = null;
   if (activeRole === "PROVIDER") {
-    amountAud = (await getCapacitySummary(invitedByUserId)) ? 0 : PROVIDER_DIRECT_CONNECT_PRICE_AUD;
+    if (!(await getCapacitySummary(invitedByUserId))) {
+      throw new ForbiddenError("Direct Connect is included in paid Provider plans. Subscribe to a Provider plan to send a Direct Connect invitation.");
+    }
+    amountAud = 0;
   }
 
   const existing = await prisma.jobInvite.findUnique({
@@ -57,15 +70,8 @@ export async function createInvite(
   });
   if (existing?.status === "PENDING") throw new ConflictError("An invitation is already pending for this person");
 
-  // §9.3 — a Provider may send up to 3 concurrent paid invites for one job.
-  if (activeRole === "PROVIDER") {
-    const pendingCount = await prisma.jobInvite.count({
-      where: { jobId, status: "PENDING", amountAud: { not: null } },
-    });
-    if (pendingCount >= 3) {
-      throw new ConflictError("You can have at most 3 pending Direct Connect invitations open for one job");
-    }
-  }
+  // The historical three-invite fee safeguard is deliberately not enforced: the guide says the final invitation /
+  // concurrency limit is still an operational decision. Overfilling is prevented at offer/confirmation time instead.
 
   if (existing) {
     if (existing.status === "ACCEPTED") throw new ConflictError("This person has already accepted an invitation to this job");

@@ -3,6 +3,9 @@ import { asyncHandler } from "../../utils/async-handler";
 import { requireAuth } from "../../middleware/auth.middleware";
 import { requireAdmin, requireSuperAdmin } from "../../middleware/role.middleware";
 import * as ctrl from "./admin.controller";
+import * as offers from "../subscriptions/billing-offers.service";
+import { success } from "../../utils/response";
+import { BadRequestError } from "../../lib/errors";
 
 const router = Router();
 
@@ -34,7 +37,22 @@ router.patch("/listings/:id/status", asyncHandler(ctrl.updateListingStatus));
 
 // ── Documents ─────────────────────────────────────────────────────────────────
 router.get("/documents/:id/view",    asyncHandler(ctrl.viewDocument));
-router.patch("/documents/:id/verify", asyncHandler(ctrl.verifyDocument));
+// Hidden 2026-11-30: documents are submit-only, nobody verifies them. Handler and service are kept.
+// router.patch("/documents/:id/verify", asyncHandler(ctrl.verifyDocument));
+
+// ── Sales codes, salesperson wallets, payments (Provider guide 5 Nov 2026) ───
+router.get("/sales-codes",                    asyncHandler(async (_req, res) => success(res, { codes: await offers.adminListSalesCodes() })));
+router.post("/sales-codes",                   asyncHandler(async (req, res) => success(res, { code: await offers.adminCreateSalesCode(req.body ?? {}) }, 201)));
+router.patch("/sales-codes/:id",              asyncHandler(async (req, res) => success(res, { code: await offers.adminSetSalesCodeActive(req.params.id, req.body?.active === true) })));
+router.get("/sales-commissions",              asyncHandler(async (req, res) => success(res, { commissions: await offers.adminListCommissions(typeof req.query.salesCodeId === "string" ? req.query.salesCodeId : undefined) })));
+router.patch("/sales-commissions/:id",        asyncHandler(async (req, res) => {
+  const status = req.body?.status;
+  if (status !== "AVAILABLE" && status !== "PAID_OUT") throw new BadRequestError("status must be AVAILABLE or PAID_OUT");
+  success(res, { commission: await offers.adminSetCommissionStatus(req.params.id, status) });
+}));
+router.get("/subscription-payments",          asyncHandler(async (_req, res) => success(res, { payments: await offers.adminListPayments() })));
+router.post("/subscription-payments/:id/refund", asyncHandler(async (req, res) => success(res, { payment: await offers.adminRefundPayment(req.params.id) })));
+router.post("/billing/run-renewals",          asyncHandler(async (_req, res) => success(res, await offers.runMockRenewals())));
 
 // ── Subscriptions ─────────────────────────────────────────────────────────────
 router.get("/subscriptions",                asyncHandler(ctrl.listSubscriptions));

@@ -1,3 +1,4 @@
+import { resolveOffer, recordFirstPayment, listPayments, type CheckoutQuote } from "./billing-offers.service";
 // subscription.service.ts — Phase 1 subscription + plan management.
 //
 // Plans live in the Plan table (seeded rows). In Phase 2 the Stripe price ID
@@ -59,10 +60,27 @@ function withBillingFields<T extends { activatedAt: Date; cancelledAt: Date | nu
 
 // ─── List plans ───────────────────────────────────────────────────────────────
 
+// Retired products that may still sit as active rows in an existing database (Support Worker guide, 5 Nov 2026:
+// Available Now is included in Basic, so the old Worker add-on is never offered or sold).
+const RETIRED_PLAN_KEYS = ["WORKER_AVAILABLE_NOW", "WORKER_AVAILABLE_NOW_ANNUAL"];
+
+// Current approved inclusions (client guides, 5 Nov 2026), applied even where an older database still holds old copy.
+const CURRENT_FEATURES: Record<string, string[]> = {
+  WORKER_BASIC: ["Unlimited eligible public Connect actions", "My Schedule and Available Now", "Profile discovery and matching notifications", "Messaging and relevant notifications"],
+  WORKER_BASIC_ANNUAL: ["Unlimited eligible public Connect actions", "My Schedule and Available Now", "Profile discovery and matching notifications", "Messaging and relevant notifications", "Billed annually"],
+  PLAN_MANAGER_BASIC: ["Unlimited genuine connections and authorised sourcing", "Connected-user activity", "Professional network", "Referral review and messages", "Administration tracking"],
+};
+
 export async function listPlans(role?: UserRole) {
+  const rows = await listPlanRows(role);
+  return rows.map((p: { key: string; features: unknown }) => (CURRENT_FEATURES[p.key] ? { ...p, features: CURRENT_FEATURES[p.key] } : p));
+}
+
+async function listPlanRows(role?: UserRole) {
   return (prisma as any).plan.findMany({
     where: {
       active: true,
+      key: { notIn: RETIRED_PLAN_KEYS },
       ...(role ? { role } : {}),
     },
     orderBy: [{ role: "asc" }, { amountAud: "asc" }],
@@ -144,6 +162,12 @@ export interface ActivateResult {
     planName: string;
     amountAud: string;
   }[];
+  payment?: {
+    listAmountAud: number;
+    discountAud: number;
+    amountPaidAud: number;
+    offer: { source: string; code: string; label: string } | null;
+  };
   _dev_payment?: {
     plan: string;
     amount: number;
@@ -157,6 +181,7 @@ export async function activateAccount(
   activeRole: UserRole,
   planId?: string,
   addOnPlanIds: string[] = [],
+  code?: string | null,
 ): Promise<ActivateResult> {
   const user = await prisma.user.findUnique({ where: { id: userId } });
   if (!user) throw new NotFoundError("User not found");
@@ -177,6 +202,7 @@ export async function activateAccount(
   let subscriptionRow: { id: string; mockReceiptRef: string | null } | null = null;
   let plan: { key: string; name: string; amountAud: unknown } | null = null;
   const addOnRows: { id: string; mockReceiptRef: string | null; plan: { key: string; name: string; amountAud: unknown } }[] = [];
+  let paidQuote: CheckoutQuote | null = null;
 
   if (needsPlan) {
     if (!planId) {
@@ -192,9 +218,13 @@ export async function activateAccount(
 
     const mockReceiptRef = `DEV-${randomUUID().toUpperCase()}`;
 
+    // Validate any referral/sales code before anything is written, so a bad code changes nothing.
+    await resolveOffer(userId, activeRole, plan as any, code);
+
     // Re-activating the same plan must not stack duplicate ACTIVE rows.
+    const existingSub = await (prisma as any).userSubscription.findFirst({ where: { userId, planId, status: "ACTIVE" } });
     subscriptionRow =
-      (await (prisma as any).userSubscription.findFirst({ where: { userId, planId, status: "ACTIVE" } })) ??
+      existingSub ??
       (await (prisma as any).userSubscription.create({
         data: {
           userId,
@@ -204,6 +234,13 @@ export async function activateAccount(
           activatedAt:    new Date(),
         },
       }));
+    if (!existingSub && subscriptionRow) {
+      const { quote } = await recordFirstPayment({
+        userId, role: activeRole, subscriptionId: subscriptionRow.id, plan: plan as any,
+        activatedAt: (subscriptionRow as any).activatedAt ?? new Date(), code,
+      });
+      paidQuote = quote;
+    }
 
     for (const addOnId of addOnPlanIds) {
       const addOnPlan = await (prisma as any).plan.findFirst({
@@ -243,6 +280,14 @@ export async function activateAccount(
       planName:  (plan as any).name,
       amountAud: String((plan as any).amountAud),
     };
+    if (paidQuote) {
+      result.payment = {
+        listAmountAud: paidQuote.listAmountAud,
+        discountAud:   paidQuote.discountAud,
+        amountPaidAud: paidQuote.amountDueAud,
+        offer:         paidQuote.offer ? { source: paidQuote.offer.source, code: paidQuote.offer.code, label: paidQuote.offer.label } : null,
+      };
+    }
     if (addOnRows.length > 0) {
       result.addOns = addOnRows.map((row) => ({
         id:        row.id,
@@ -254,7 +299,7 @@ export async function activateAccount(
     if (process.env.NODE_ENV !== "production") {
       result._dev_payment = {
         plan:     (plan as any).key,
-        amount:   Number((plan as any).amountAud),
+        amount:   paidQuote ? paidQuote.amountDueAud : Number((plan as any).amountAud),
         currency: "AUD",
         receipt:  subscriptionRow.mockReceiptRef!,
       };
@@ -286,6 +331,13 @@ export async function getActiveBasePlanKey(userId: string, role: UserRole): Prom
     orderBy: { activatedAt: "desc" },
   });
   return sub?.plan?.key ?? null;
+}
+
+// ─── Worker Basic (Support Worker feature guide, 5 Nov 2026) ────────────────────
+// Basic (monthly or annual) includes My Schedule and Available Now — there is no paid Available Now add-on.
+export async function hasWorkerBasic(userId: string): Promise<boolean> {
+  const key = await getActiveBasePlanKey(userId, "SUPPORT_WORKER");
+  return !!key && key.startsWith("WORKER_BASIC");
 }
 
 // ─── hasActiveAddOn ───────────────────────────────────────────────────────────
@@ -438,7 +490,7 @@ const ADD_ON_BASE_NAME: Partial<Record<UserRole, string>> = {
 };
 
 export async function activateAddOn(userId: string, role: UserRole, planId: string) {
-  const addOn = await (prisma as any).plan.findFirst({ where: { id: planId, role, active: true, isAddOn: true } });
+  const addOn = await (prisma as any).plan.findFirst({ where: { id: planId, role, active: true, isAddOn: true, key: { notIn: RETIRED_PLAN_KEYS } } });
   if (!addOn) throw new NotFoundError("Add-on plan not found or not valid for your role");
 
   const baseKey = await getActiveBasePlanKey(userId, role);
@@ -461,7 +513,7 @@ export async function activateAddOn(userId: string, role: UserRole, planId: stri
 }
 
 // Provider doc PR-OM01 — plan, billing, passes and promotion history in one chronological list.
-export interface BillingHistoryItem { kind: "PLAN" | "SHIFT_PASS" | "FEATURED_SHIFT" | "PLATINUM_TILE" | "LISTING" | "DIRECT_CONNECT"; label: string; amountAud: number | null; at: string; detail: string }
+export interface BillingHistoryItem { kind: "PAYMENT" | "PLAN" | "SHIFT_PASS" | "FEATURED_SHIFT" | "PLATINUM_TILE" | "LISTING" | "DIRECT_CONNECT"; label: string; amountAud: number | null; at: string; detail: string }
 
 export async function getBillingHistory(userId: string): Promise<BillingHistoryItem[]> {
   const [subs, passes, featured, tiles, listings, connects] = await Promise.all([
@@ -471,9 +523,22 @@ export async function getBillingHistory(userId: string): Promise<BillingHistoryI
     prisma.platinumTileCampaign.findMany({ where: { providerUserId: userId }, orderBy: { createdAt: "desc" }, take: 50 }),
     prisma.providerListing.findMany({ where: { providerUserId: userId, standardPaidAt: { not: null } }, select: { title: true, standardPaidAt: true, isFeatured: true, featuredSince: true, listingExpiresAt: true }, orderBy: { standardPaidAt: "desc" }, take: 50 }),
     // Pricing V2 §9 — Direct Connect is charged only once the worker accepts.
-    prisma.jobInvite.findMany({ where: { invitedByUserId: userId, status: "ACCEPTED", amountAud: { not: null } }, include: { job: { select: { title: true } } }, orderBy: { respondedAt: "desc" }, take: 50 }),
+    prisma.jobInvite.findMany({ where: { invitedByUserId: userId, status: "ACCEPTED", amountAud: { gt: 0 } }, include: { job: { select: { title: true } } }, orderBy: { respondedAt: "desc" }, take: 50 }),
   ]);
+  const payments = await listPayments(userId);
+  const SOURCE_LABEL: Record<string, string> = { REFERRAL: "Referral offer", SALES_CODE: "Sales code", REFERRAL_REWARD: "Refer & Earn free month" };
   const out: BillingHistoryItem[] = [
+    ...payments.map((p: any) => ({
+      kind: "PAYMENT" as const,
+      label: `${p.kind === "RENEWAL" ? "Renewal" : "Payment"}: ${p.planName}`,
+      amountAud: Number(p.amountPaidAud),
+      at: new Date(p.createdAt).toISOString(),
+      detail: [
+        p.status === "REFUNDED" ? "Refunded" : null,
+        Number(p.discountAud) > 0 ? `${SOURCE_LABEL[p.discountSource] ?? "Discount"}${p.code ? ` ${p.code}` : ""}: −$${Number(p.discountAud).toFixed(2)} off $${Number(p.listAmountAud).toFixed(2)}` : null,
+        `Covers ${new Date(p.periodStart).toLocaleDateString("en-AU")} – ${new Date(p.periodEnd).toLocaleDateString("en-AU")}`,
+      ].filter(Boolean).join(" · "),
+    })),
     ...subs.map((s) => ({ kind: "PLAN" as const, label: `Plan: ${s.plan.name}`, amountAud: null, at: s.activatedAt.toISOString(), detail: s.cancelledAt ? `Cancelled ${s.cancelledAt.toLocaleDateString("en-AU")}, access until ${s.expiresAt ? s.expiresAt.toLocaleDateString("en-AU") : "period end"}` : s.status === "ACTIVE" ? "Active" : s.status })),
     ...passes.map((p) => ({ kind: "SHIFT_PASS" as const, label: "Single Shift Pass", amountAud: Number(p.priceAud), at: p.purchasedAt.toISOString(), detail: p.consumedAt ? "Used" : "Unused" })),
     ...featured.map((f) => ({ kind: "FEATURED_SHIFT" as const, label: `Featured Shift: ${f.job.title}`, amountAud: Number(f.priceAud), at: f.purchasedAt.toISOString(), detail: `Until ${f.expiresAt.toLocaleString("en-AU", { dateStyle: "short", timeStyle: "short" })}` })),

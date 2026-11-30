@@ -2,10 +2,12 @@
 // Starts, Offers and Assignments, Team Availability, Reports, Promotions). Reuses existing tables; the only new
 // tables are the Team Availability request/reply pair.
 
+import { offerDeadline, offerIsLive, OFFER_EXPIRED_MESSAGE } from "../../lib/offer-window";
 import { prisma } from "../../lib/prisma";
 import { notify } from "../../lib/notify";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "../../lib/errors";
 import { missingRequiredDocs } from "../../middleware/marketplace.middleware";
+import { confirmedSlotCount, offerStage, offerData } from "../jobs/provider-staffing";
 import { providerServiceCategories, categoryLabel } from "../../lib/provider-categories";
 import { devCodesEnabled } from "../../config/env";
 
@@ -194,7 +196,7 @@ export async function confirmedStarts(userId: string) {
       where: { selectedApplicantUserId: userId, status: "ASSIGNED" },
       orderBy: { scheduledStartAt: "asc" },
       take: 50,
-      select: { ...JOB_CARD, selectedAt: true, assignedWorker: { select: { name: true } } },
+      select: { ...JOB_CARD, selectedAt: true, workerConfirmedAt: true, assignedWorker: { select: { name: true } } },
     }),
     prisma.supportRequest.findMany({
       where: { selectedApplicantUserId: userId, status: { in: ["CONFIRMED", "IN_PROGRESS", "COMPLETED"] } },
@@ -209,7 +211,13 @@ export async function confirmedStarts(userId: string) {
   const rec = new Map(records.map((r) => [r.jobId, r]));
   return {
     awaitingAcceptance: pending.map((a) => ({ ...toCard(a.job as unknown as JobCardRow), applicationStatus: a.status, respondedAt: a.updatedAt })),
-    awaitingIntake: intake.map((j) => ({ ...toCard(j as unknown as JobCardRow), selectedAt: j.selectedAt, workerName: j.assignedWorker?.name ?? null, intake: rec.get(j.id) ?? null })),
+    // 3-step flow (18 Nov 2026): offers a Participant or Coordinator sent to this Provider. Accepting (with an employee
+    // chosen) confirms the booking immediately.
+    offersReceived: intake.filter((j) => !j.workerConfirmedAt).map((j) => ({
+      ...toCard(j as unknown as JobCardRow), selectedAt: j.selectedAt,
+      respondBy: j.selectedAt ? offerDeadline(j.selectedAt, j.scheduledStartAt).toISOString() : null,
+    })),
+    awaitingIntake: intake.filter((j) => !!j.workerConfirmedAt).map((j) => ({ ...toCard(j as unknown as JobCardRow), selectedAt: j.selectedAt, workerName: j.assignedWorker?.name ?? null, intake: rec.get(j.id) ?? null })),
     startConfirmed: confirmed.map((j) => ({ ...toCard(j as unknown as JobCardRow), workerName: j.assignedWorker?.name ?? null })),
   };
 }
@@ -262,6 +270,20 @@ export async function offersAndAssignments(userId: string) {
     }),
   ]);
 
+  // Provider staffing offers to external applicants on requests still being staffed (offer → accept → confirm).
+  const externalOffers = await prisma.jobApplication.findMany({
+    where: { status: "SELECTED", job: { postedByUserId: userId, status: "OPEN" } },
+    orderBy: { updatedAt: "desc" },
+    take: 100,
+    select: {
+      id: true, status: true, applicationData: true, updatedAt: true,
+      applicant: { select: { name: true } },
+      job: { select: { id: true, title: true, suburb: true, scheduledStartAt: true, scheduledEndAt: true, urgency: true, status: true } },
+    },
+  });
+  const extOpen = externalOffers.filter((a) => offerStage(a) !== "CONFIRMED");
+  const extConfirmed = externalOffers.filter((a) => offerStage(a) === "CONFIRMED");
+
   // A roster member has no login, so the confirmed offer is what names them on the assignment.
   const confirmedOffers = assignments.length
     ? await prisma.internalShiftOffer.findMany({ where: { jobId: { in: assignments.map((a) => a.id) }, status: "CONFIRMED" }, select: { jobId: true, memberName: true } })
@@ -279,11 +301,23 @@ export async function offersAndAssignments(userId: string) {
         id: `selected-${j.id}`, kind: "SELECTED" as const, to: j.selectedApplicant?.name ?? "Selected worker", sentAt: j.selectedAt, amountAud: null,
         job: { id: j.id, title: j.title, suburb: j.suburb, scheduledStartAt: j.scheduledStartAt, urgency: j.urgency },
       })),
+      ...extOpen.map((a) => ({
+        id: `offer-${a.id}`, kind: "SELECTED" as const, stage: offerStage(a), to: a.applicant.name,
+        sentAt: (offerData(a).offerSentAt as string | undefined) ?? a.updatedAt, amountAud: null,
+        job: { id: a.job.id, title: a.job.title, suburb: a.job.suburb, scheduledStartAt: a.job.scheduledStartAt, urgency: a.job.urgency },
+      })),
     ],
-    assignments: assignments.map((j) => ({
-      id: j.id, title: j.title, suburb: j.suburb, scheduledStartAt: j.scheduledStartAt, scheduledEndAt: j.scheduledEndAt,
-      urgency: j.urgency, status: j.status, workerName: j.assignedWorker?.name ?? j.selectedApplicant?.name ?? confirmedNames.get(j.id) ?? "Worker",
-    })),
+    assignments: [
+      ...assignments.map((j) => ({
+        id: j.id, title: j.title, suburb: j.suburb, scheduledStartAt: j.scheduledStartAt, scheduledEndAt: j.scheduledEndAt,
+        urgency: j.urgency, status: j.status, workerName: j.assignedWorker?.name ?? j.selectedApplicant?.name ?? confirmedNames.get(j.id) ?? "Worker",
+      })),
+      // Confirmed workers on a multi-worker request whose other slots are still open.
+      ...extConfirmed.map((a) => ({
+        id: a.job.id, title: a.job.title, suburb: a.job.suburb, scheduledStartAt: a.job.scheduledStartAt, scheduledEndAt: a.job.scheduledEndAt,
+        urgency: a.job.urgency, status: "CONFIRMED", workerName: a.applicant.name,
+      })),
+    ],
   };
 }
 
@@ -498,14 +532,31 @@ export async function createInternalOffer(providerUserId: string, input: { jobId
   });
   if (isManaged) {
     await notify.sendPushNotification(id, "Shift offer from your organisation",
-      "Your organisation sent you a shift offer. Open your dashboard to accept or decline. An offer does not confirm the shift.",
+      "Your organisation sent you a shift offer. Open your dashboard to accept or decline — accepting confirms the shift.",
       { offerId: offer.id }, "TEAM_AVAILABILITY_REQUEST").catch(() => undefined);
   }
   return offer;
 }
 
+// 3-step flow (client demos, 18 Nov 2026): an accepted internal offer confirms the booking straight away — there is no
+// separate Provider confirmation. Eligibility and clashes are checked at acceptance; if they fail, the offer stays
+// pending and the reason is shown. Offers past their timing-band deadline expire and can't be accepted.
 async function setOfferStatus(offerId: string, status: "ACCEPTED" | "DECLINED") {
-  return prisma.internalShiftOffer.update({ where: { id: offerId }, data: { status, respondedAt: new Date() } });
+  const offer = await prisma.internalShiftOffer.findUnique({ where: { id: offerId }, include: { job: { select: { scheduledStartAt: true } } } });
+  if (!offer) throw new NotFoundError("Offer not found");
+  if (status === "ACCEPTED" && !offerIsLive(offer.sentAt, offer.job.scheduledStartAt)) {
+    await prisma.internalShiftOffer.update({ where: { id: offerId }, data: { status: "EXPIRED" } });
+    throw new BadRequestError(OFFER_EXPIRED_MESSAGE);
+  }
+  const updated = await prisma.internalShiftOffer.update({ where: { id: offerId }, data: { status, respondedAt: new Date() } });
+  if (status !== "ACCEPTED") return updated;
+  try {
+    await confirmInternalOffer(offer.providerUserId, offerId);
+  } catch (err) {
+    await prisma.internalShiftOffer.updateMany({ where: { id: offerId, status: "ACCEPTED" }, data: { status: "PENDING", respondedAt: null } });
+    throw err;
+  }
+  return prisma.internalShiftOffer.findUnique({ where: { id: offerId } });
 }
 
 // The Provider records the answer of a roster member (e.g. after a phone call), or - on staging only - previews the
@@ -520,7 +571,8 @@ export async function recordInternalOfferResponse(providerUserId: string, offerI
   return setOfferStatus(offerId, status);
 }
 
-// Provider doc P30/P31: confirmation follows acceptance and a fresh eligibility check. The slot is committed once
+// Provider doc P30/P31 (as revised 18 Nov 2026): runs automatically when the offer is accepted; still callable for
+// legacy offers accepted before the 3-step flow. Confirmation follows a fresh eligibility check. The slot is committed once
 // (concurrent confirmations cannot overfill it), the other offers for a filled request are closed, and a request
 // with more workers required than confirmed stays open as a partial vacancy.
 export async function confirmInternalOffer(providerUserId: string, offerId: string) {
@@ -559,7 +611,7 @@ export async function confirmInternalOffer(providerUserId: string, offerId: stri
   }
 
   const result = await prisma.$transaction(async (tx) => {
-    const filled = await tx.internalShiftOffer.count({ where: { jobId: job.id, status: "CONFIRMED" } });
+    const filled = await confirmedSlotCount(job.id, tx); // internal + confirmed external offers share the slots
     if (filled >= job.workersRequired) throw new ConflictError("Every slot on this request is already filled.");
     const fresh = await tx.internalShiftOffer.updateMany({ where: { id: offerId, status: "ACCEPTED" }, data: { status: "CONFIRMED", respondedAt: new Date() } });
     if (fresh.count === 0) throw new ConflictError("This offer was just updated. Refresh and try again.");
@@ -571,6 +623,9 @@ export async function confirmInternalOffer(providerUserId: string, offerId: stri
         data: { status: "ASSIGNED", workerConfirmedAt: new Date(), selectedAt: new Date(), ...(offer.memberType === "MANAGED" && offer.memberUserId ? { assignedWorkerUserId: offer.memberUserId } : {}) },
       });
       await tx.internalShiftOffer.updateMany({ where: { jobId: job.id, status: { in: ["PENDING", "ACCEPTED"] } }, data: { status: "EXPIRED" } });
+      const openApps = await tx.jobApplication.findMany({ where: { jobId: job.id, status: { in: ["INTERESTED", "SHORTLISTED", "SELECTED"] } }, select: { id: true, status: true, applicationData: true } });
+      const toClose = openApps.filter((a) => offerStage(a) !== "CONFIRMED").map((a) => a.id);
+      if (toClose.length) await tx.jobApplication.updateMany({ where: { id: { in: toClose } }, data: { status: "REQUEST_FILLED" } });
     }
     return { filled: nowFilled, required: job.workersRequired, complete };
   }, { isolationLevel: "Serializable" });
@@ -600,7 +655,7 @@ export async function respondToInternalOffer(workerUserId: string, offerId: stri
   const result = await setOfferStatus(offerId, status);
   // Provider doc P71: the Provider is told when an internal offer is answered.
   void notify.sendPushNotification(offer.providerUserId, `Internal offer ${status === "ACCEPTED" ? "accepted" : "declined"}`,
-    `${offer.memberName} ${status === "ACCEPTED" ? "accepted" : "declined"} your shift offer.`, { jobId: offer.jobId }, "TEAM_AVAILABILITY_REQUEST").catch(() => undefined);
+    `${offer.memberName} ${status === "ACCEPTED" ? "accepted your shift offer — the booking is confirmed" : "declined your shift offer"}.`, { jobId: offer.jobId }, "TEAM_AVAILABILITY_REQUEST").catch(() => undefined);
   return result;
 }
 
