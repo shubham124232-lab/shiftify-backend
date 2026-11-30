@@ -1,13 +1,12 @@
 // Provider staffing lifecycle (Provider feature guide, 5 Nov 2026).
 // A Provider request built by the staffing wizard (it carries `distribution`) follows the demo flow:
-//   Send offer -> worker accepts -> Provider rechecks credentials/conflicts and confirms -> slot filled.
+//   Send offer -> worker accepts -> Provider rechecks conflicts and confirms -> slot filled.
 // Several workers can be required; the request becomes ASSIGNED only when every slot is confirmed.
 // Per-application offer stages live in JobApplication.applicationData (offerSentAt / offerAcceptedAt /
 // offerConfirmedAt) so no migration is needed. Internal-first records stay off external feeds through
 // visibilityTarget INTERNAL_ONLY until "Publish externally".
 import { prisma } from "../../lib/prisma";
 import { ForbiddenError, ConflictError } from "../../lib/errors";
-import { getWorkerChecks } from "../worker-checks/worker-checks.service";
 import type { JobStatus, UserRole } from "@prisma/client";
 
 export const INTERNAL_ONLY = "INTERNAL_ONLY";
@@ -40,7 +39,7 @@ export function offerStage(app: AppLike): OfferStage | null {
 }
 
 /**
- * Credentials and clash check, run when an offer is sent and again when the Provider confirms.
+ * Clash check, run when an offer is sent and again when the Provider confirms.
  * Organisations (Provider applicants) can staff several shifts at once, so only individual workers are checked.
  */
 export async function assertWorkerFreeAndEligible(
@@ -50,15 +49,6 @@ export async function assertWorkerFreeAndEligible(
   name = "This worker",
 ) {
   if (applicantRole !== "SUPPORT_WORKER") return;
-  try {
-    const checks = await getWorkerChecks(workerUserId);
-    if (checks.newWorkRestricted) {
-      throw new ForbiddenError(`${name}'s credentials are not current, so they can't be confirmed for new work. Ask them to update their checks first.`);
-    }
-  } catch (e) {
-    if (e instanceof ForbiddenError) throw e; // a non-worker account has no checks to evaluate
-  }
-
   const overlapping = { id: { not: job.id }, scheduledStartAt: { lt: job.scheduledEndAt }, scheduledEndAt: { gt: job.scheduledStartAt } };
   const confirmedJob = await prisma.supportRequest.findFirst({
     where: {

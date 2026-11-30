@@ -15,7 +15,6 @@ import {
   introductoryActionsUsed, incrementIntroductoryActions, INTRODUCTORY_ACTION_LIMIT, hasActiveAddOn,
 } from "../subscriptions/subscription.service";
 import { computeApplicationScore, EXPERIENCE_LEVEL_RANK } from "./job-scoring";
-import { assertEngagementReady } from "../worker-checks/worker-checks.service";
 import {
   INTERNAL_ONLY, INTERNAL_MODES, isProviderStaffing, distributionMode, offerData, offerStage,
   assertWorkerFreeAndEligible, confirmedSlotCount, staffingSummaries,
@@ -2125,18 +2124,6 @@ export async function selectApplicant(jobId: string, appId: string, posterId: st
   // Provider staffing request: "Send offer" only — the worker accepts, then the Provider confirms (confirmProviderOffer).
   if (isProviderStaffing(job!)) return sendProviderOffer(job!, app);
 
-  // Worker verification guide (30 Oct 2026): a Coordinator's individual-worker confirmation needs a current recorded
-  // suitability review, and a worker with expired/suspended/revoked core checks can't be confirmed for new work.
-  if (job!.forParticipantUserId !== posterId) {
-    const [poster, applicant] = await Promise.all([
-      prisma.user.findUnique({ where: { id: posterId }, select: { roles: { select: { role: true } } } }),
-      prisma.user.findUnique({ where: { id: app.applicantUserId }, select: { roles: { select: { role: true } } } }),
-    ]);
-    const posterIsCoordinator = !!poster?.roles.some((r) => r.role === "COORDINATOR");
-    const individualWorker = !!applicant?.roles.some((r) => r.role === "SUPPORT_WORKER") && !applicant.roles.some((r) => r.role === "PROVIDER");
-    if (posterIsCoordinator && individualWorker) await assertEngagementReady(posterId, app.applicantUserId, jobId);
-  }
-
   // 3-step flow (client demos, 18 Nov 2026): selecting a response is "Send offer". The booking is confirmed when the
   // worker/Provider accepts (confirmAssignment) before the offer deadline. Other applicants stay open until then,
   // so the poster can offer to someone else if this offer is declined or expires.
@@ -2195,7 +2182,7 @@ async function sendProviderOffer(job: OfferJob, app: OfferApp) {
 
 // Worker side of a Provider offer — called from confirmAssignment.
 // 3-step flow (client demos, 18 Nov 2026): a valid worker acceptance confirms the booking straight away.
-// There is no separate Provider confirmation; credentials and clashes are checked here instead.
+// There is no separate Provider confirmation; clashes are checked here instead.
 async function acceptProviderOffer(job: OfferJob, userId: string) {
   const app = await prisma.jobApplication.findUnique({
     where: { jobId_applicantUserId: { jobId: job.id, applicantUserId: userId } },
@@ -2575,7 +2562,7 @@ export async function undoAcceptance(jobId: string, userId: string) {
 // - An independent worker accepts personally.
 // - A Provider must choose an eligible, available employee it is authorised to roster in the same step. That
 //   employee is notified of the confirmed assignment and does not accept separately.
-// Credentials and clashes are checked now, and an expired offer can't be accepted.
+// Clashes are checked now, and an expired offer can't be accepted.
 
 export function offerRespondBy(job: { status: JobStatus; selectedAt: Date | null; scheduledStartAt: Date; workerConfirmedAt: Date | null }): Date | null {
   if (job.status !== "ASSIGNED" || job.workerConfirmedAt || !job.selectedAt) return null;

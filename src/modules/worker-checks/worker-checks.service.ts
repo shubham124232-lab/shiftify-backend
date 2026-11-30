@@ -233,3 +233,30 @@ export async function assertEngagementReady(reviewerUserId: string, workerUserId
   if (!review) throw new BadRequestError("Record an engagement suitability review for this worker before confirming them.");
   if (review.snapshotHash !== checks.snapshotHash) throw new BadRequestError("This worker's checks changed since your last engagement review. Review them again before confirming.");
 }
+
+// ── Plain document list (2026-11-30) ─────────────────────────────────────────
+// Documents are submit-only, so the routes serve what each connected worker has uploaded, with no
+// statuses or restrictions. Files open only from an application (jobs/applicant-documents.service).
+// The check and review functions above are kept but are no longer used by any route or gate.
+const SUBMITTED_DOC_SELECT = { id: true, docType: true, title: true, uploadedAt: true, expiryDate: true } as const;
+
+export async function listWorkerDocuments(engagerUserId: string) {
+  const ids = (await engagedWorkerIds(engagerUserId)).slice(0, 100);
+  const [workers, counts] = await Promise.all([
+    prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, avatarUrl: true }, orderBy: { name: "asc" } }),
+    prisma.document.groupBy({ by: ["userId"], where: { userId: { in: ids }, supersededAt: null }, _count: { _all: true } }),
+  ]);
+  return workers.map((worker) => ({ worker, documentCount: counts.find((c) => c.userId === worker.id)?._count._all ?? 0 }));
+}
+
+export async function getWorkerDocumentsForEngager(engagerUserId: string, workerUserId: string) {
+  await assertCanView(engagerUserId, workerUserId);
+  const worker = await prisma.user.findUnique({ where: { id: workerUserId }, select: { id: true, name: true, avatarUrl: true } });
+  if (!worker) throw new NotFoundError("Worker not found");
+  const documents = await prisma.document.findMany({
+    where: { userId: workerUserId, supersededAt: null },
+    orderBy: { uploadedAt: "desc" },
+    select: SUBMITTED_DOC_SELECT,
+  });
+  return { worker, documents };
+}

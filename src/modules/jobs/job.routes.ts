@@ -53,6 +53,8 @@ router.patch ("/:id/assignments/:assignmentId/status", asyncHandler(assignmentCt
 // ── Applications ───────────────────────────────────────────────────────────
 router.post  ("/:id/apply",                           blockManagedSelfService, asyncHandler(ctrl.applyToJob));
 router.get   ("/:id/applications",                    asyncHandler(ctrl.listApplications));
+router.get   ("/:id/applications/:appId/documents",   asyncHandler(ctrl.listApplicantDocuments));
+router.get   ("/:id/applications/:appId/documents/:documentId/view", asyncHandler(ctrl.viewApplicantDocument));
 router.patch ("/:id/applications/:appId/select",      asyncHandler(ctrl.selectApplicant));
 router.post  ("/:id/featured-shift",                  asyncHandler(ctrl.purchaseFeaturedShift));
 router.patch ("/:id/applications/:appId/shortlist",   asyncHandler(ctrl.shortlistApplicant));

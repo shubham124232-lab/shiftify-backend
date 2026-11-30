@@ -37,7 +37,8 @@ router.patch("/listings/:id/status", asyncHandler(ctrl.updateListingStatus));
 
 // ── Documents ─────────────────────────────────────────────────────────────────
 router.get("/documents/:id/view",    asyncHandler(ctrl.viewDocument));
-router.patch("/documents/:id/verify", asyncHandler(ctrl.verifyDocument));
+// Hidden 2026-11-30: documents are submit-only, nobody verifies them. Handler and service are kept.
+// router.patch("/documents/:id/verify", asyncHandler(ctrl.verifyDocument));
 
 // ── Sales codes, salesperson wallets, payments (Provider guide 5 Nov 2026) ───
 router.get("/sales-codes",                    asyncHandler(async (_req, res) => success(res, { codes: await offers.adminListSalesCodes() })));

@@ -3,6 +3,7 @@ import { UnauthorizedError, BadRequestError } from "../../lib/errors";
 import { success } from "../../utils/response";
 import { parse } from "../../utils/validate";
 import * as svc from "./job.service";
+import * as applicantDocs from "./applicant-documents.service";
 import {
   createJobSchema,
   publishJobSchema,
@@ -180,6 +181,18 @@ export async function listApplications(req: Request, res: Response): Promise<voi
   if (!req.user) throw new UnauthorizedError();
   const apps = await svc.listApplications(req.params.id, req.user.id);
   success(res, { applications: apps });
+}
+
+// GET /jobs/:id/applications/:appId/documents  (poster only)
+export async function listApplicantDocuments(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, await applicantDocs.listApplicantDocuments(req.params.id, req.params.appId, req.user.id));
+}
+
+// GET /jobs/:id/applications/:appId/documents/:documentId/view  (poster only)
+export async function viewApplicantDocument(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, await applicantDocs.getApplicantDocumentViewUrl(req.params.id, req.params.appId, req.params.documentId, req.user.id));
 }
 
 // PATCH /jobs/:id/applications/:appId/select

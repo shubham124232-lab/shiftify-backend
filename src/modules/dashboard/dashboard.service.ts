@@ -461,9 +461,13 @@ async function providerDashboard(userId: string) {
   const soon = new Date(now.getTime() + 30 * 86400000);
   const expiringSoon: { label: string; date: Date }[] = [];
   const addIfSoon = (label: string, date: Date | null | undefined) => { if (date && date <= soon) expiringSoon.push({ label, date }); };
-  addIfSoon("Public liability insurance", expiryProfile?.publicLiabilityExpiryDate);
-  addIfSoon("Professional indemnity insurance", expiryProfile?.professionalIndemnityExpiryDate);
-  addIfSoon("Workers compensation insurance", expiryProfile?.workersCompExpiryDate);
+  // Insurance reminders hidden 2026-11-30 (code kept); listing expiries stay.
+  const insuranceRemindersEnabled: boolean = false;
+  if (insuranceRemindersEnabled) {
+    addIfSoon("Public liability insurance", expiryProfile?.publicLiabilityExpiryDate);
+    addIfSoon("Professional indemnity insurance", expiryProfile?.professionalIndemnityExpiryDate);
+    addIfSoon("Workers compensation insurance", expiryProfile?.workersCompExpiryDate);
+  }
   for (const l of expiringListings) addIfSoon(`Listing: ${l.title}`, l.listingExpiresAt);
 
   return {

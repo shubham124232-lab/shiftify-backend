@@ -187,13 +187,17 @@ async function alreadyReminded(userId: string, key: string): Promise<boolean> {
   return !!hit;
 }
 
+// Hidden 2026-11-30: document and Provider insurance expiry reminders are off (code kept).
+// Vacancy listing reminders below stay on.
+const DOCUMENT_EXPIRY_REMINDERS_ENABLED: boolean = false;
+
 async function remindProviderExpiries(): Promise<void> {
   try {
     const soon = new Date(Date.now() + 30 * 24 * HOUR_MS);
     const now = new Date();
-    const profiles = await prisma.providerProfile.findMany({
+    const profiles = DOCUMENT_EXPIRY_REMINDERS_ENABLED ? await prisma.providerProfile.findMany({
       select: { userId: true, publicLiabilityExpiryDate: true, professionalIndemnityExpiryDate: true, workersCompExpiryDate: true },
-    });
+    }) : [];
     for (const p of profiles) {
       const items: [string, Date | null][] = [
         ["public liability insurance", p.publicLiabilityExpiryDate],
@@ -209,10 +213,10 @@ async function remindProviderExpiries(): Promise<void> {
           `Your ${label} ${expired ? "expired" : "expires"} on ${when.toLocaleDateString("en-AU")}.`, { key }, "DOCUMENT_EXPIRING");
       }
     }
-    const docs = await prisma.document.findMany({
+    const docs = DOCUMENT_EXPIRY_REMINDERS_ENABLED ? await prisma.document.findMany({
       where: { expiryDate: { lte: soon }, user: { OR: [{ providerProfile: { isNot: null } }, { parentUserId: { not: null } }] } },
       select: { id: true, docType: true, expiryDate: true, user: { select: { id: true, name: true, parentUserId: true } } },
-    });
+    }) : [];
     for (const d of docs) {
       const owner = d.user.parentUserId ?? d.user.id;
       const key = `doc:${d.id}`;
