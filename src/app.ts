@@ -16,6 +16,7 @@ import dashboardRoutes    from "./modules/dashboard/dashboard.routes";
 import jobRoutes          from "./modules/jobs/job.routes";
 import reviewRoutes       from "./modules/jobs/review.routes";
 import pmRoutes           from "./modules/pm/pm.routes";
+import pmWorkspaceRoutes  from "./modules/pm/pm-workspace.routes";
 import directConnectRoutes from "./modules/direct-connect/direct-connect.routes";
 import uploadRoutes       from "./modules/upload/upload.routes";
 import listingRoutes      from "./modules/listings/listing.routes";
@@ -35,6 +36,8 @@ import directInquiryRoutes          from "./modules/direct-inquiries/direct-inqu
 import publicProfileRoutes          from "./modules/public-profiles/public-profile.routes";
 import publicShiftboardRoutes       from "./modules/public-shiftboard/public-shiftboard.routes";
 import publicHomeRoutes            from "./modules/public-home/public-home.routes";
+import workerCheckRoutes           from "./modules/worker-checks/worker-checks.routes";
+import coordinatorCaseRoutes       from "./modules/coordinator-cases/coordinator-case.routes";
 import { errorMiddleware } from "./middleware/error.middleware";
 import { requireAuth }    from "./middleware/auth.middleware";
 import { asyncHandler }   from "./utils/async-handler";
@@ -103,6 +106,7 @@ app.use("/jobs",          jobRoutes);
 app.use("/reviews",       reviewRoutes);
 app.get ("/invoices",     requireAuth, asyncHandler(listInvoices));
 app.use("/pm",            pmRoutes);
+app.use("/pm",            pmWorkspaceRoutes);
 app.use("/direct-connect", directConnectRoutes);
 app.use("/upload",        uploadRoutes);
 app.use("/provider/listings", listingRoutes);
@@ -120,6 +124,8 @@ app.use("/availability-listings",   availabilityListingRoutes);
 app.use("/professional-search",     professionalSearchRoutes);
 app.use("/direct-inquiries",         directInquiryRoutes);
 app.use("/public-profiles",          publicProfileRoutes);
+app.use("/worker-checks",            workerCheckRoutes);
+app.use("/coordinator-cases",        coordinatorCaseRoutes);
 
 // ── 404 ─────────────────────────────────────────────────────────────────────
 app.use((_req, res) => {

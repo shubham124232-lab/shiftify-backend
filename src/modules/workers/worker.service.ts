@@ -10,9 +10,8 @@ import { workerAudienceWhere, toFirstNameInitial, maskLocation } from "./worker-
 // (Pricing V2 §3.6). Provider is not gated — worker browsing is included in
 // every paid Provider Organisation plan (§5.2 item 30), no separate add-on.
 // Participants and Plan Managers are not gated either — Growth isn't sold to those roles.
-const GROWTH_PLAN_KEY: Partial<Record<UserRole, string>> = {
-  COORDINATOR: "COORDINATOR_GROWTH",
-};
+// SC feature guide (27 Oct 2026): worker discovery is core for Coordinators too; Growth adds Direct Invite only.
+const GROWTH_PLAN_KEY: Partial<Record<UserRole, string>> = {};
 
 // GET /workers/available — public "Post My Availability" browse feed.
 // Only surfaces workers who have opted in via isPubliclyListed.

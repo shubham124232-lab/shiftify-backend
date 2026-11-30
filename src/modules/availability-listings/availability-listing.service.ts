@@ -1,8 +1,18 @@
 import { prisma } from "../../lib/prisma";
-import { NotFoundError, ForbiddenError } from "../../lib/errors";
+import { NotFoundError, ForbiddenError, ApiError } from "../../lib/errors";
+import { hasWorkerBasic } from "../subscriptions/subscription.service";
 import type { CreateAvailabilityListingInput, UpdateAvailabilityListingInput } from "../../validators/availability-listing.schema";
 
+// Support Worker guide (5 Nov 2026): My Schedule is included in Basic. Free or exhausted workers keep their existing
+// records visible but need Basic to publish or re-activate a schedule.
+async function requireBasicToPublish(workerUserId: string) {
+  if (!(await hasWorkerBasic(workerUserId))) {
+    throw new ApiError(403, "SUBSCRIPTION_REQUIRED", "My Schedule is included in Shiftify Basic. Choose Basic on the Membership page to publish working times.");
+  }
+}
+
 export async function createAvailabilityListing(workerUserId: string, data: CreateAvailabilityListingInput) {
+  await requireBasicToPublish(workerUserId); // new schedules are created ACTIVE
   return prisma.availabilityListing.create({
     data: { workerUserId, ...data },
   });
@@ -25,7 +35,8 @@ async function requireOwnedListing(workerUserId: string, id: string) {
 }
 
 export async function updateAvailabilityListing(workerUserId: string, id: string, data: UpdateAvailabilityListingInput) {
-  await requireOwnedListing(workerUserId, id);
+  const existing = await requireOwnedListing(workerUserId, id);
+  if (data.status === "ACTIVE" && existing.status !== "ACTIVE") await requireBasicToPublish(workerUserId);
   return prisma.availabilityListing.update({ where: { id }, data });
 }
 

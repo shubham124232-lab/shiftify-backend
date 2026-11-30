@@ -1,4 +1,3 @@
-import { randomUUID } from "crypto";
 import { prisma } from "../../lib/prisma";
 import {
   NotFoundError,
@@ -13,11 +12,10 @@ import type {
   RespondDirectConnectInput,
 } from "../../validators/direct-connect.schema";
 
-const DIRECT_CONNECT_FEE_AUD = 9.99;
-
-// ─── Provider sends a Direct Connect invite to a worker ───────────────────────
-// No charge on send. Provider Final handoff: $9.99 is only taken if the worker accepts.
-
+// ─── Legacy no-shift "recruit to my roster" Direct Connect ─────────────────────
+// Provider feature guide (5 Nov 2026): Direct Connect requires an active external staffing request and is included in
+// paid plans with no fee. This endpoint has no staffing request, so new invites are refused and Providers are sent to
+// the job-linked flow (POST /job-invites/:jobId). Listing and responding to existing rows still work, with no charge.
 export async function createDirectConnect(
   providerUserId: string,
   activeRole: UserRole,
@@ -25,6 +23,9 @@ export async function createDirectConnect(
 ) {
   if (activeRole !== "PROVIDER") {
     throw new ForbiddenError("Only providers can send Direct Connect invites");
+  }
+  if (activeRole === "PROVIDER") {
+    throw new BadRequestError("Direct Connect must be sent from an active external staffing request. Choose the request, then invite the worker.");
   }
 
   const worker = await prisma.user.findUnique({
@@ -100,7 +101,7 @@ export async function respondToDirectConnect(
   }
 
   const newStatus = input.action === "ACCEPT" ? "ACCEPTED" : "DECLINED";
-  const mockReceiptRef = input.action === "ACCEPT" ? `DEV-${randomUUID().toUpperCase()}` : null;
+  const mockReceiptRef: string | null = null; // Direct Connect carries no fee, so no receipt is recorded.
 
   const updated = await prisma.directConnectRequest.update({
     where: { id: requestId },
@@ -112,7 +113,7 @@ export async function respondToDirectConnect(
   });
 
   const providerBody = input.action === "ACCEPT"
-    ? `${updated.worker.name} accepted your Direct Connect invite. $${DIRECT_CONNECT_FEE_AUD.toFixed(2)} charged.`
+    ? `${updated.worker.name} accepted your Direct Connect invite.`
     : `${updated.worker.name} declined your Direct Connect invite.`;
 
   void notify.sendPushNotification(

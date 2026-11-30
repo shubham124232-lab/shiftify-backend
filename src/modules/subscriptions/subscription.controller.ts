@@ -1,18 +1,35 @@
 import type { Request, Response } from "express";
 import { success } from "../../utils/response";
-import { BadRequestError, UnauthorizedError } from "../../lib/errors";
+import { BadRequestError, NotFoundError, UnauthorizedError } from "../../lib/errors";
+import { prisma } from "../../lib/prisma";
+import { resolveOffer } from "./billing-offers.service";
 import * as svc from "./subscription.service";
 import type { UserRole } from "@prisma/client";
 
 // POST /subscriptions/activate
 export async function activateSubscription(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  const { planId, addOnPlanIds } = req.body as { planId?: string; addOnPlanIds?: string[] };
+  const { planId, addOnPlanIds, code } = req.body as { planId?: string; addOnPlanIds?: string[]; code?: string };
   const role = req.activeRole;
   if (!role) throw new UnauthorizedError("No active role");
+  if (code !== undefined && (typeof code !== "string" || code.length > 40)) throw new BadRequestError("Enter a valid code.");
 
-  const result = await svc.activateAccount(req.user.id, role as UserRole, planId, addOnPlanIds ?? []);
+  const result = await svc.activateAccount(req.user.id, role as UserRole, planId, addOnPlanIds ?? [], code);
   success(res, result);
+}
+
+// POST /subscriptions/quote — price a checkout (with any referral or sales code) before paying.
+export async function quoteCheckout(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const { planId, code } = req.body as { planId?: string; code?: string };
+  const role = req.activeRole;
+  if (!role) throw new UnauthorizedError("No active role");
+  if (!planId || typeof planId !== "string") throw new BadRequestError("Choose a plan first.");
+  if (code !== undefined && (typeof code !== "string" || code.length > 40)) throw new BadRequestError("Enter a valid code.");
+  const plan = await prisma.plan.findFirst({ where: { id: planId, role: role as UserRole, active: true } });
+  if (!plan) throw new NotFoundError("Plan not found for your role");
+  const quote = await resolveOffer(req.user.id, role as UserRole, plan, code);
+  success(res, { quote });
 }
 
 // GET /subscriptions/plans?role=SUPPORT_WORKER

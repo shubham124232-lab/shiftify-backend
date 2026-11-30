@@ -17,6 +17,7 @@ router.post  ("/",                                    blockManagedSelfService, a
 router.get   ("/",                                    blockManagedMarketplaceBrowse, asyncHandler(ctrl.listJobs));
 router.get   ("/live-dashboard",                      blockManagedMarketplaceBrowse, asyncHandler(ctrl.listLiveDashboardJobs));
 router.get   ("/my",                                  asyncHandler(ctrl.listMyJobs));
+router.get   ("/my-offers",                           asyncHandler(ctrl.listMyOffers));
 router.get   ("/connections/mine",                    asyncHandler(ctrl.listMyConnections));
 router.get   ("/earnings/mine",                        asyncHandler(ctrl.listMyEarnings));
 router.get   ("/messages/threads",                    asyncHandler(ctrl.listMessageThreads));
@@ -28,14 +29,21 @@ router.patch ("/:id/cancel",                          asyncHandler(ctrl.cancelJo
 router.post  ("/:id/replacement",                     asyncHandler(ctrl.createReplacementRequest));
 router.post  ("/:id/duplicate",                       asyncHandler(ctrl.duplicateJob));
 router.patch ("/:id/publish",                         asyncHandler(ctrl.publishJob));
+router.patch ("/:id/publish-external",                asyncHandler(ctrl.publishJobExternally));
 
 // ── Lifecycle ──────────────────────────────────────────────────────────────
 router.patch ("/:id/assign-worker",                   asyncHandler(ctrl.assignWorker));
+router.post  ("/:id/direct-offer",                     asyncHandler(ctrl.sendDirectOffer));
+router.patch ("/:id/decline-offer",                    blockManagedSelfService, asyncHandler(ctrl.declineOffer));
+router.patch ("/:id/undo-offer",                       asyncHandler(ctrl.undoOffer));
+router.patch ("/:id/undo-accept",                      blockManagedSelfService, asyncHandler(ctrl.undoAcceptance));
+router.get   ("/:id/rosterable-workers",              asyncHandler(ctrl.listRosterableWorkers));
 router.patch ("/:id/confirm-assignment",              blockManagedSelfService, asyncHandler(ctrl.confirmAssignment));
 router.patch ("/:id/start",                           asyncHandler(ctrl.startJob));
 router.patch ("/:id/complete",                        asyncHandler(ctrl.completeJob));
 router.patch ("/:id/worker-payment",                   asyncHandler(ctrl.setWorkerPaymentStatus));
 router.patch ("/:id/confirm",                         asyncHandler(ctrl.confirmJob));
+router.patch ("/:id/question-completion",             asyncHandler(ctrl.questionCompletion));
 
 // ── Multi-worker roster (additive to assign-worker above) ──────────────────
 router.post  ("/:id/assignments",                     asyncHandler(assignmentCtrl.createAssignment));
@@ -48,6 +56,7 @@ router.get   ("/:id/applications",                    asyncHandler(ctrl.listAppl
 router.patch ("/:id/applications/:appId/select",      asyncHandler(ctrl.selectApplicant));
 router.post  ("/:id/featured-shift",                  asyncHandler(ctrl.purchaseFeaturedShift));
 router.patch ("/:id/applications/:appId/shortlist",   asyncHandler(ctrl.shortlistApplicant));
+router.patch ("/:id/applications/:appId/confirm",     asyncHandler(ctrl.confirmProviderOffer));
 router.patch ("/:id/applications/:appId/decline",     asyncHandler(ctrl.declineApplicant));
 router.patch ("/:id/applications/:appId/note",        asyncHandler(ctrl.setApplicationNote));
 router.patch ("/:id/applications/:appId/withdraw",    asyncHandler(ctrl.withdrawApplication));

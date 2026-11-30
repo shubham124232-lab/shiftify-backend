@@ -1,5 +1,5 @@
 import type { Request, Response } from "express";
-import { UnauthorizedError } from "../../lib/errors";
+import { UnauthorizedError, BadRequestError } from "../../lib/errors";
 import { success } from "../../utils/response";
 import { parse } from "../../utils/validate";
 import * as svc from "./job.service";
@@ -108,7 +108,7 @@ export async function updateDraftJob(req: Request, res: Response): Promise<void>
 // PATCH /jobs/:id/publish
 export async function publishJob(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  const job = await svc.publishJob(req.params.id, req.user.id, role(req));
+  const job = await svc.publishJob(req.params.id, req.user.id, role(req), { authorityConfirmed: req.body?.authorityConfirmed === true });
   success(res, { job });
 }
 
@@ -123,7 +123,11 @@ export async function assignWorker(req: Request, res: Response): Promise<void> {
 // PATCH /jobs/:id/confirm-assignment
 export async function confirmAssignment(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  const job = await svc.confirmAssignment(req.params.id, req.user.id);
+  const body = (req.body ?? {}) as { workerUserId?: unknown; rosterAuthorityConfirmed?: unknown };
+  const job = await svc.confirmAssignment(req.params.id, req.user.id, {
+    workerUserId: typeof body.workerUserId === "string" && body.workerUserId ? body.workerUserId : undefined,
+    rosterAuthorityConfirmed: body.rosterAuthorityConfirmed === true,
+  });
   success(res, { job });
 }
 
@@ -367,6 +371,24 @@ export async function listInvoices(req: Request, res: Response): Promise<void> {
   success(res, { invoices });
 }
 
+// PATCH /jobs/:id/publish-external — internal-first Provider record goes to the external marketplace
+export async function publishJobExternally(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, { job: await svc.publishJobExternally(req.params.id, req.user.id, role(req)) });
+}
+
+// PATCH /jobs/:id/applications/:appId/confirm — Provider confirms an offer the worker accepted
+export async function confirmProviderOffer(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, await svc.confirmProviderOffer(req.params.id, req.params.appId, req.user.id));
+}
+
+// PATCH /jobs/:id/question-completion — participant questions the worker's completion report
+export async function questionCompletion(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, { job: await svc.questionCompletion(req.params.id, req.user.id, String((req.body as { note?: unknown })?.note ?? "")) });
+}
+
 // PATCH /jobs/:id/pause
 export async function pauseJob(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
@@ -390,4 +412,42 @@ export async function extendJob(req: Request, res: Response): Promise<void> {
 export async function rebroadcastJob(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   success(res, await svc.rebroadcastJob(req.params.id, req.user.id));
+}
+
+// GET /jobs/:id/rosterable-workers — Provider's eligible employees for an offer it received (best match first).
+export async function listRosterableWorkers(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, await svc.listRosterableWorkers(req.params.id, req.user.id));
+}
+
+// POST /jobs/:id/direct-offer — offer to a suitable professional who hasn't applied.
+export async function sendDirectOffer(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const userId = typeof req.body?.userId === "string" ? req.body.userId : "";
+  if (!userId) throw new BadRequestError("Choose who to send the offer to.");
+  success(res, { job: await svc.sendDirectOffer(req.params.id, req.user.id, req.activeRole as UserRole, userId) });
+}
+
+// PATCH /jobs/:id/undo-offer — 10-second guarded Undo for the poster.
+export async function undoOffer(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, { job: await svc.undoOffer(req.params.id, req.user.id, typeof req.body?.appId === "string" ? req.body.appId : undefined) });
+}
+
+// PATCH /jobs/:id/undo-accept — 10-second guarded Undo for the person who accepted.
+export async function undoAcceptance(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, { job: await svc.undoAcceptance(req.params.id, req.user.id) });
+}
+
+// PATCH /jobs/:id/decline-offer — decline any offer sent to the caller.
+export async function declineOffer(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, { job: await svc.declineOffer(req.params.id, req.user.id) });
+}
+
+// GET /jobs/my-offers — live offers addressed to the caller ("Offers to answer").
+export async function listMyOffers(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, { offers: await svc.listMyOffers(req.user.id) });
 }

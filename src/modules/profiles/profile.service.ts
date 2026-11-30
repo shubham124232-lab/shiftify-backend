@@ -4,7 +4,7 @@
 
 import { prisma } from "../../lib/prisma";
 import { ConflictError, NotFoundError, ApiError } from "../../lib/errors";
-import { hasActiveAddOn } from "../subscriptions/subscription.service";
+import { hasWorkerBasic } from "../subscriptions/subscription.service";
 import type { ParticipantProfileInput  } from "../../validators/profile-participant.schema";
 import type { WorkerProfileInput       } from "../../validators/profile-worker.schema";
 import type { ProviderProfileInput     } from "../../validators/profile-provider.schema";
@@ -138,11 +138,11 @@ export async function upsertWorkerProfile(userId: string, data: WorkerProfileInp
 
   // Start/clear the 24h "Available Now" window whenever the toggle changes.
   if ("isAvailableNow" in profileData) {
-    if (profileData.isAvailableNow && !(await hasActiveAddOn(userId, "SUPPORT_WORKER", "WORKER_AVAILABLE_NOW"))) {
+    if (profileData.isAvailableNow && !(await hasWorkerBasic(userId))) {
       throw new ApiError(
         403,
         "SUBSCRIPTION_REQUIRED",
-        "Available Now is a Power Up that needs Shiftify Basic. Choose Basic and add Available Now on the Membership page to continue.",
+        "Available Now is included in Shiftify Basic. Choose Basic on the Membership page to turn it on.",
       );
     }
     // A future "Available from" schedules the status instead of switching it on now (the cron starts it).
