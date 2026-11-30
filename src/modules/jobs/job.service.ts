@@ -12,6 +12,7 @@ import { notify } from "../../lib/notify";
 import { canAccessMarketplace, missingRequiredDocs } from "../../middleware/marketplace.middleware";
 import { assertEngagementReady, assertWorkerChecksReady } from "../worker-checks/worker-checks.service";
 import { authorityLapsed } from "../../lib/authority";
+import { assertProviderVerified } from "../provider-verification/provider-verification.service";
 import {
   subscriptionGated, getActiveBasePlanKey, hasUnconsumedShiftPass, consumeShiftPass,
   introductoryActionsUsed, incrementIntroductoryActions, INTRODUCTORY_ACTION_LIMIT, hasActiveAddOn,
@@ -229,6 +230,8 @@ export function isCoordinatorDirectInvite(role: UserRole, visibilityTarget?: str
 
 async function assertPostingAllowance(userId: string, role: UserRole, visibilityTarget?: string | null): Promise<boolean> {
   if (role !== "COORDINATOR" && role !== "PROVIDER") return false;
+
+  if (role === "PROVIDER") await assertProviderVerified(userId);
 
   if (isCoordinatorDirectInvite(role, visibilityTarget)) {
     if (!(await hasActiveAddOn(userId, "COORDINATOR", "COORDINATOR_GROWTH"))) {
@@ -1898,6 +1901,7 @@ export async function applyToJob(
     );
   }
   if (activeRole === "SUPPORT_WORKER") await assertWorkerChecksReady(applicantId, jobId);
+  if (activeRole === "PROVIDER") await assertProviderVerified(applicantId);
 
   // Provider PR-OA03 / Journey 18 — an unregistered Provider is excluded from NDIA-managed work.
   if (activeRole === "PROVIDER") {
@@ -1914,8 +1918,9 @@ export async function applyToJob(
     }
   }
 
-  // Subscription gate (#51/#52) — workers/providers need an active plan for their role.
-  if (!(await subscriptionGated(applicantId, activeRole))) {
+  // Subscription gate (#51/#52) — workers need an active plan row; a Provider with none uses the introductory actions,
+  // the same free-tier rule as posting.
+  if (activeRole !== "PROVIDER" && !(await subscriptionGated(applicantId, activeRole))) {
     throw new ApiError(
       403,
       "SUBSCRIPTION_REQUIRED",
@@ -1937,7 +1942,8 @@ export async function applyToJob(
   // Connecting again to the same request after withdrawing does not use another introductory action —
   // the first Connect to it was already counted.
   const priorConnect = (await prisma.jobApplication.count({ where: { jobId, applicantUserId: applicantId } })) > 0;
-  if (!invitedToJob && !priorConnect && applicantPlanKey?.endsWith("_FREE")) {
+  const freeTier = activeRole === "PROVIDER" ? (!applicantPlanKey || applicantPlanKey.endsWith("_FREE")) : !!applicantPlanKey?.endsWith("_FREE");
+  if (!invitedToJob && !priorConnect && freeTier) {
     const introUsed = await introductoryActionsUsed(applicantId, activeRole);
     if (introUsed >= INTRODUCTORY_ACTION_LIMIT) {
       if (!(await hasUnconsumedShiftPass(applicantId, activeRole))) {
@@ -2621,7 +2627,7 @@ export async function listRosterableWorkers(jobId: string, providerId: string) {
   return { workers: rows, bestMatchId: rows.find((r) => r.eligible)?.id ?? null, respondBy: offerRespondBy(job!) };
 }
 
-export async function confirmAssignment(jobId: string, userId: string, input: { workerUserId?: string; rosterAuthorityConfirmed?: boolean } = {}) {
+export async function confirmAssignment(jobId: string, userId: string, input: { workerUserId?: string; rosterAuthorityConfirmed?: boolean; handoverConfirmed?: boolean } = {}) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
   if (isProviderStaffing(job!) && job!.status === "OPEN") return acceptProviderOffer(job!, userId);
@@ -2645,6 +2651,7 @@ export async function confirmAssignment(jobId: string, userId: string, input: { 
   if (isProvider) {
     if (!input.workerUserId) throw new BadRequestError("Choose the worker who will attend before accepting this offer.");
     if (!input.rosterAuthorityConfirmed) throw new BadRequestError("Confirm you're authorised to roster this employee onto the shift.");
+    if (!input.handoverConfirmed) throw new BadRequestError("Confirm the agreement, safety, handover and suitability steps are complete.");
     const worker = await prisma.user.findUnique({ where: { id: input.workerUserId }, include: { roles: true } });
     if (!worker) throw new NotFoundError("Worker not found");
     if (worker.parentUserId !== userId) throw new ForbiddenError("You can only assign an employee from your own team. Independent workers accept offers themselves.");

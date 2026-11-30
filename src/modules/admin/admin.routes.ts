@@ -5,6 +5,7 @@ import { requireAdmin, requireSuperAdmin } from "../../middleware/role.middlewar
 import * as ctrl from "./admin.controller";
 import * as offers from "../subscriptions/billing-offers.service";
 import * as workerChecks from "../worker-checks/worker-checks.service";
+import * as providerVerification from "../provider-verification/provider-verification.service";
 import { success } from "../../utils/response";
 import { BadRequestError, UnauthorizedError } from "../../lib/errors";
 
@@ -47,6 +48,13 @@ router.get("/worker-checks/:workerId", asyncHandler(async (req, res) => success(
 router.post("/worker-checks/:workerId/:checkId/review", asyncHandler(async (req, res) => {
   if (!req.user) throw new UnauthorizedError();
   success(res, await workerChecks.reviewCheck(req.user.id, req.params.workerId, req.params.checkId, req.body ?? {}));
+}));
+
+// ── Provider minimum business checks review ──
+router.get("/provider-verifications", asyncHandler(async (_req, res) => success(res, { queue: await providerVerification.listBusinessVerificationQueue() })));
+router.post("/provider-verifications/:userId/review", asyncHandler(async (req, res) => {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, await providerVerification.reviewBusinessVerification(req.user.id, req.params.userId, req.body ?? {}));
 }));
 
 // ── Sales codes, salesperson wallets, payments (Provider guide 5 Nov 2026) ───

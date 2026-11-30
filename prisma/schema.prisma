@@ -839,6 +839,11 @@ model ProviderProfile {
   displayPublicPhone      Boolean  @default(false)
   // Provider doc PR-V01 — business address for minimum verification (additive).
   businessAddress         String?
+  // Minimum business checks recorded by a Shiftify reviewer (additive).
+  businessVerificationStatus      String    @default("NOT_SUBMITTED") // NOT_SUBMITTED | SUBMITTED | VERIFIED | MORE_INFO_NEEDED | UNABLE_TO_VERIFY
+  businessVerificationReason      String?
+  businessVerificationSubmittedAt DateTime?
+  businessVerifiedAt              DateTime?
   logoUrl             String?
   websiteUrl          String?
   socialLinks         Json? // { facebook, instagram, linkedin }

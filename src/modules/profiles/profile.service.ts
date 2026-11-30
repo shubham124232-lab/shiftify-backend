@@ -221,7 +221,14 @@ export async function upsertProviderProfile(userId: string, data: ProviderProfil
     }
   }
 
-  const profileFields = { ...fields, ...(abn !== undefined ? { abn } : {}) };
+  // A different legal entity needs its business checks again.
+  const nameChanged = typeof fields.businessName === "string" && !!existing && fields.businessName !== existing.businessName;
+  const abnChanged = abn !== undefined && !!existing && abn !== existing.abn;
+  const recheck = (nameChanged || abnChanged) && existing!.businessVerificationStatus !== "NOT_SUBMITTED"
+    ? { businessVerificationStatus: "NOT_SUBMITTED", businessVerificationReason: null, businessVerifiedAt: null, businessVerificationSubmittedAt: null }
+    : {};
+
+  const profileFields = { ...fields, ...(abn !== undefined ? { abn } : {}), ...recheck };
 
   return prisma.providerProfile.upsert({
     where:  { userId },

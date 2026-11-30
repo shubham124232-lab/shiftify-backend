@@ -124,10 +124,11 @@ export async function assignWorker(req: Request, res: Response): Promise<void> {
 // PATCH /jobs/:id/confirm-assignment
 export async function confirmAssignment(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  const body = (req.body ?? {}) as { workerUserId?: unknown; rosterAuthorityConfirmed?: unknown };
+  const body = (req.body ?? {}) as { workerUserId?: unknown; rosterAuthorityConfirmed?: unknown; handoverConfirmed?: unknown };
   const job = await svc.confirmAssignment(req.params.id, req.user.id, {
     workerUserId: typeof body.workerUserId === "string" && body.workerUserId ? body.workerUserId : undefined,
     rosterAuthorityConfirmed: body.rosterAuthorityConfirmed === true,
+    handoverConfirmed: body.handoverConfirmed === true,
   });
   success(res, { job });
 }
