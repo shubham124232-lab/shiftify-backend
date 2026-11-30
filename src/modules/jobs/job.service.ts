@@ -1011,11 +1011,14 @@ export async function listMyJobs(userId: string, activeRole: UserRole, status?: 
     take:    100,
   });
 
-  const posterRoles = await resolvePosterRoles(jobs);
   // SC-M01 "Shortlisted" view — how many responses on each request the poster has shortlisted.
-  const shortlistRows = jobs.length
-    ? await prisma.jobApplication.groupBy({ by: ["jobId"], where: { jobId: { in: jobs.map((j) => j.id) }, status: "SHORTLISTED" }, _count: { _all: true } })
-    : [];
+  // Independent of the poster-role lookup, so both round trips run together.
+  const [posterRoles, shortlistRows] = await Promise.all([
+    resolvePosterRoles(jobs),
+    jobs.length
+      ? prisma.jobApplication.groupBy({ by: ["jobId"], where: { jobId: { in: jobs.map((j) => j.id) }, status: "SHORTLISTED" }, _count: { _all: true } })
+      : Promise.resolve([] as { jobId: string; _count: { _all: number } }[]),
+  ]);
   const shortlistedByJob = new Map(shortlistRows.map((r) => [r.jobId, r._count._all]));
   return {
     jobs: jobs.map(({ createdAt, totalHours, _count, postedBy, forParticipant, selectedApplicant, assignedWorker, applications, postedByUserId, ...rest }) => {
