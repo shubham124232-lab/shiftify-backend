@@ -157,7 +157,7 @@ export async function replyToInquiry(inquiryId: string, userId: string, body: st
   });
   await prisma.directInquiry.update({
     where: { id: rootId },
-    data: { status: parent.kind === "HOME_LIVING" ? "QUALIFIED" : "RESPONDED", readAt: parent.readAt ?? new Date() },
+    data: { status: "RESPONDED", readAt: parent.readAt ?? new Date() },
   });
   await notify.sendPushNotification(parent.senderUserId, "New reply", `${reply.sender.name} replied to your enquiry.`, { directInquiryId: reply.id }, "DIRECT_INQUIRY_RECEIVED");
   return reply;

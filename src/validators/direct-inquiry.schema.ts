@@ -12,10 +12,12 @@ export const sendDirectInquirySchema = z.object({
   listingId: z.string().uuid().optional(),
 });
 
+// One intake list for every enquiry type. QUALIFIED, COMPATIBILITY and IN_PROGRESS are older housing values on saved records.
+const INTAKE_STATUSES = ["NEW", "RESPONDED", "FOLLOW_UP", "ASSESSMENT", "INSPECTION", "CONFIRMED", "CONVERTED", "UNSUITABLE", "CLOSED", "ARCHIVED"] as const;
 export const INQUIRY_STATUSES = {
-  DIRECT:      ["NEW", "RESPONDED", "FOLLOW_UP", "ASSESSMENT", "CONFIRMED", "CONVERTED", "UNSUITABLE", "CLOSED", "ARCHIVED"],
-  CAPACITY:    ["NEW", "RESPONDED", "FOLLOW_UP", "ASSESSMENT", "CONFIRMED", "CONVERTED", "UNSUITABLE", "CLOSED", "ARCHIVED"],
-  HOME_LIVING: ["NEW", "QUALIFIED", "INSPECTION", "COMPATIBILITY", "IN_PROGRESS", "CONFIRMED", "UNSUITABLE", "CLOSED", "ARCHIVED"],
+  DIRECT:      INTAKE_STATUSES,
+  CAPACITY:    INTAKE_STATUSES,
+  HOME_LIVING: [...INTAKE_STATUSES, "QUALIFIED", "COMPATIBILITY", "IN_PROGRESS"],
 } as const;
 
 export const updateInquiryStatusSchema = z.object({ status: z.string().min(1).max(30) }).strict();
