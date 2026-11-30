@@ -5,6 +5,7 @@
 import { prisma } from "../../lib/prisma";
 import { ConflictError, NotFoundError, ApiError } from "../../lib/errors";
 import { hasWorkerBasic } from "../subscriptions/subscription.service";
+import { assertWorkerChecksReady } from "../worker-checks/worker-checks.service";
 import type { ParticipantProfileInput  } from "../../validators/profile-participant.schema";
 import type { WorkerProfileInput       } from "../../validators/profile-worker.schema";
 import type { ProviderProfileInput     } from "../../validators/profile-provider.schema";
@@ -135,6 +136,11 @@ export async function upsertWorkerProfile(userId: string, data: WorkerProfileInp
 
   const existing  = await prisma.workerProfile.findUnique({ where: { userId } });
   const nextStep  = Math.max(existing?.profileStep ?? 0, incomingStep ?? 0);
+
+  // Worker Checks: publishing the profile or newly offering Available Now needs every advertised service cleared.
+  if ((profileData.isPubliclyListed === true && !existing?.isPubliclyListed) || (profileData.isAvailableNow === true && !existing?.isAvailableNow)) {
+    await assertWorkerChecksReady(userId);
+  }
 
   // Start/clear the 24h "Available Now" window whenever the toggle changes.
   if ("isAvailableNow" in profileData) {

@@ -10,6 +10,7 @@ import {
 } from "../../lib/errors";
 import { notify } from "../../lib/notify";
 import { canAccessMarketplace, missingRequiredDocs } from "../../middleware/marketplace.middleware";
+import { assertEngagementReady, assertWorkerChecksReady } from "../worker-checks/worker-checks.service";
 import {
   subscriptionGated, getActiveBasePlanKey, hasUnconsumedShiftPass, consumeShiftPass,
   introductoryActionsUsed, incrementIntroductoryActions, INTRODUCTORY_ACTION_LIMIT, hasActiveAddOn,
@@ -1870,6 +1871,7 @@ export async function applyToJob(
       `Complete your profile before applying: ${access.missing.join("; ")}`,
     );
   }
+  if (activeRole === "SUPPORT_WORKER") await assertWorkerChecksReady(applicantId, jobId);
 
   // Provider PR-OA03 / Journey 18 — an unregistered Provider is excluded from NDIA-managed work.
   if (activeRole === "PROVIDER") {
@@ -2165,6 +2167,7 @@ async function sendProviderOffer(job: OfferJob, app: OfferApp) {
   if ((await confirmedSlotCount(job.id)) >= job.workersRequired) throw new ConflictError("Every slot on this request is already filled.");
   const worker = await prisma.user.findUnique({ where: { id: app.applicantUserId }, select: { name: true } });
   await assertWorkerFreeAndEligible(app.applicantUserId, app.applicantRole, job, worker?.name ?? "This worker");
+  if (app.applicantRole === "SUPPORT_WORKER") await assertEngagementReady(job.postedByUserId, app.applicantUserId, job.id);
 
   await prisma.jobApplication.update({
     where: { id: app.id },
@@ -2198,6 +2201,7 @@ async function acceptProviderOffer(job: OfferJob, userId: string) {
     throw new BadRequestError(OFFER_EXPIRED_MESSAGE);
   }
   await assertWorkerFreeAndEligible(userId, app.applicantRole, job, "You");
+  if (app.applicantRole === "SUPPORT_WORKER") await assertWorkerChecksReady(userId, job.id);
   const accepted = { ...app, applicationData: { ...offerData(app), offerAcceptedAt: (offerData(app).offerAcceptedAt as string | undefined) ?? new Date().toISOString() } };
   await finaliseProviderOffer(job, accepted);
   void notify.sendPushNotification(
@@ -2623,10 +2627,12 @@ export async function confirmAssignment(jobId: string, userId: string, input: { 
     const missingDocs = await missingRequiredDocs(worker.id, "SUPPORT_WORKER");
     if (missingDocs.length > 0) throw new ForbiddenError(`This worker can't be assigned until their documents are submitted: ${missingDocs.join("; ")}`);
     await assertWorkerFreeAndEligible(worker.id, "SUPPORT_WORKER", job!, worker.name);
+    await assertEngagementReady(userId, worker.id, jobId);
     assignedWorkerUserId = worker.id;
     workerName = worker.name;
   } else {
     await assertWorkerFreeAndEligible(userId, "SUPPORT_WORKER", job!, "You");
+    await assertWorkerChecksReady(userId, jobId);
   }
 
   const [updated] = await prisma.$transaction([

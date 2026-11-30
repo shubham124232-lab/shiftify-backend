@@ -1,171 +1,315 @@
-// Worker Checks (worker verification guide, 30 Oct 2026; SC feature guide, 27 Oct 2026).
+// Worker Checks (client demo sites, Nov 2026): reviewer-recorded checks for each individual worker, the
+// engaging party's suitability review, and the blocking that follows. Rules live in worker-checks.model.ts.
 //
-// Builds each individual worker's check summary from the evidence Shiftify already holds (verified documents
-// and profile confirmations), and records the engaging party's suitability review. Rules from the guide:
-//  • Upload alone never becomes Checked — only an admin-verified document does.
-//  • Missing or expired core checks restrict new work; a service-specific problem restricts only that service.
-//  • An organisation's registration does not verify the individual workers it supplies.
-//  • Engagers see scoped summaries only: no raw documents, screening numbers, dates of birth or addresses.
-//  • The review snapshot goes stale when a required check changes.
-// Not built here (production items in the guide): official register / screening database integration and the
-// restricted admin reviewer queue for checks that have no document (e.g. banning-order searches).
+// Blocking is switched on with ENABLE_WORKER_CHECK_GATES=true. Keep it off until the worker "Documents &
+// Checks" screen and the Admin review screen are live, otherwise no worker can pass.
+//
+// Engagers see scoped summaries only: no raw documents, screening numbers, dates of birth or addresses.
+// Not built: official register or screening database integration.
 
-import { createHash } from "crypto";
 import { prisma } from "../../lib/prisma";
-import { BadRequestError, ForbiddenError, NotFoundError } from "../../lib/errors";
-import type { DocumentType, UserRole } from "@prisma/client";
+import { ApiError, BadRequestError, ForbiddenError, NotFoundError } from "../../lib/errors";
+import type { UserRole } from "@prisma/client";
+import {
+  CHECK_DEFINITIONS, CORE_SCOPE, REVIEW_RESULTS, SELF_RECORDED_CHECKS, SERVICE_FLAGS, STATUS_LABEL,
+  effectiveStatus, explanationFor, findDefinition, fingerprint, needsReplacement, requestScope, requiredDefinitions,
+  type CheckConfig, type CheckScope, type CheckStatus, type ReviewResult,
+} from "./worker-checks.model";
 
-const db = prisma;
-
-export type CheckStatus =
-  | "NOT_SUBMITTED" | "SUBMITTED" | "UNDER_REVIEW" | "CHECKED" | "MORE_INFO_NEEDED"
-  | "UNABLE_TO_VERIFY" | "EXPIRED" | "SUSPENDED" | "REVOKED" | "NOT_APPLICABLE";
-
-export const STATUS_LABEL: Record<CheckStatus, string> = {
-  NOT_SUBMITTED: "Not submitted", SUBMITTED: "Submitted", UNDER_REVIEW: "Under review", CHECKED: "Checked",
-  MORE_INFO_NEEDED: "More information needed", UNABLE_TO_VERIFY: "Unable to verify", EXPIRED: "Expired",
-  SUSPENDED: "Suspended", REVOKED: "Revoked", NOT_APPLICABLE: "Not applicable",
-};
+export const workerCheckGatesOn = () => process.env.ENABLE_WORKER_CHECK_GATES === "true";
 
 export interface WorkerCheck {
   key: string;
   label: string;
-  scope: "CORE" | "SERVICE";
-  appliesTo: string;
   explanation: string;
   status: CheckStatus;
   statusLabel: string;
   checkedAt: string | null;
   expiresAt: string | null;
-  nextAction: string | null;
+  reviewer: string | null;
+  reason: string | null;
+  submittedAt: string | null;
+  documentId: string | null;
+  needsNewEvidence: boolean;
+  version: number;
 }
 
-const DAY = 24 * 60 * 60 * 1000;
+interface LoadedWorker {
+  id: string;
+  name: string;
+  avatarUrl: string | null;
+  config: CheckConfig;
+  checks: Map<string, WorkerCheck>;
+}
+
 const iso = (d?: Date | null) => (d ? d.toISOString() : null);
-const SCOPE_NOTE = "Scope and evidence must match the claimed service.";
 
-function docStatus(doc: { status: string; expiryDate: Date | null } | undefined): CheckStatus {
-  if (!doc) return "NOT_SUBMITTED";
-  if (doc.status === "EXPIRED" || (doc.expiryDate && doc.expiryDate.getTime() < Date.now())) return "EXPIRED";
-  if (doc.status === "VERIFIED") return "CHECKED";
-  if (doc.status === "REJECTED") return "MORE_INFO_NEEDED";
-  return "UNDER_REVIEW"; // UPLOADED: submitted and waiting for an authorised reviewer — upload is not verification
+// ── Loading ──────────────────────────────────────────────────────────────────
+
+async function loadWorkers(workerUserIds: string[]): Promise<Map<string, LoadedWorker>> {
+  const ids = [...new Set(workerUserIds)];
+  const out = new Map<string, LoadedWorker>();
+  if (ids.length === 0) return out;
+
+  const [users, records, configs] = await Promise.all([
+    prisma.user.findMany({
+      where: { id: { in: ids }, roles: { some: { role: "SUPPORT_WORKER" } } },
+      select: {
+        id: true, name: true, avatarUrl: true, emailVerified: true, phoneVerified: true, parentUserId: true,
+        workerProfile: {
+          select: {
+            ageGroupsSupported: true, canTransportParticipants: true, servicesOffered: true, subServices: true,
+            highIntensitySkills: true, workType: true, declarationStatement: true, ndisCodeAccepted: true,
+          },
+        },
+      },
+    }),
+    prisma.workerCheckRecord.findMany({ where: { workerUserId: { in: ids } } }),
+    prisma.workerCheckConfig.findMany({ where: { workerUserId: { in: ids } } }),
+  ]);
+
+  const now = new Date();
+  for (const user of users) {
+    const profile = user.workerProfile;
+    const stored = configs.find((c) => c.workerUserId === user.id);
+    const services = requestScope([profile?.servicesOffered, profile?.subServices]);
+    const hasHighIntensity = Array.isArray(profile?.highIntensitySkills) && profile.highIntensitySkills.length > 0;
+    // A flag is required when the worker ticked it or the profile advertises that kind of service.
+    const config: CheckConfig = {
+      independent: stored?.independent ?? !(user.parentUserId || /provider|employ/i.test(profile?.workType ?? "")),
+      children: !!stored?.children || requestScope([profile?.ageGroupsSupported]).children === true,
+      transport: !!stored?.transport || !!profile?.canTransportParticipants,
+      professional: !!stored?.professional || services.professional === true,
+      specialist: !!stored?.specialist || services.specialist === true || hasHighIntensity,
+      qualification: !!stored?.qualification,
+    };
+
+    const selfRecorded: Record<string, boolean> = {
+      contact: user.emailVerified && user.phoneVerified,
+      declaration: !!(profile?.declarationStatement && profile.ndisCodeAccepted),
+    };
+    const checks = new Map<string, WorkerCheck>();
+    for (const definition of CHECK_DEFINITIONS) {
+      const record = records.find((r) => r.workerUserId === user.id && r.checkId === definition.id);
+      const stateFromRecord = record ? { ...record, status: record.status as CheckStatus } : undefined;
+      const status: CheckStatus = !record && SELF_RECORDED_CHECKS.includes(definition.id)
+        ? (selfRecorded[definition.id] ? "CHECKED" : "NOT_SUBMITTED")
+        : effectiveStatus(stateFromRecord, now);
+      checks.set(definition.id, {
+        key: definition.id,
+        label: definition.label,
+        explanation: explanationFor(definition),
+        status,
+        statusLabel: STATUS_LABEL[status],
+        checkedAt: iso(record?.checkedAt),
+        expiresAt: iso(record?.expiresAt),
+        reviewer: record?.reviewerName ?? null,
+        reason: record?.reason ?? null,
+        submittedAt: iso(record?.submittedAt),
+        documentId: record?.documentId ?? null,
+        needsNewEvidence: needsReplacement(stateFromRecord, now),
+        version: record?.version ?? 0,
+      });
+    }
+    out.set(user.id, { id: user.id, name: user.name, avatarUrl: user.avatarUrl, config, checks });
+  }
+  return out;
 }
 
-const NEXT: Partial<Record<CheckStatus, string>> = {
-  NOT_SUBMITTED: "Worker to submit evidence",
-  UNDER_REVIEW: "Awaiting authorised Shiftify review",
-  MORE_INFO_NEEDED: "Worker to correct and resubmit",
-  EXPIRED: "Worker to submit replacement evidence for a fresh check",
-};
-
-function isChildRelated(ageGroups: unknown): boolean {
-  return Array.isArray(ageGroups) && ageGroups.some((g) => typeof g === "string" && /child|young/i.test(g));
+async function loadWorker(workerUserId: string): Promise<LoadedWorker> {
+  const worker = (await loadWorkers([workerUserId])).get(workerUserId);
+  if (!worker) throw new NotFoundError("Support worker not found");
+  return worker;
 }
 
-export async function getWorkerChecks(workerUserId: string) {
-  const user = await prisma.user.findUnique({
-    where: { id: workerUserId },
-    select: { id: true, name: true, avatarUrl: true, emailVerified: true, phoneVerified: true, roles: { select: { role: true } } },
-  });
-  if (!user || !user.roles.some((r) => r.role === "SUPPORT_WORKER")) throw new NotFoundError("Support worker not found");
-  const profile = await prisma.workerProfile.findUnique({ where: { userId: workerUserId } });
-  const docs = await prisma.document.findMany({
-    where: { userId: workerUserId, supersededAt: null },
-    orderBy: { uploadedAt: "desc" },
-    select: { docType: true, status: true, expiryDate: true, verifiedAt: true },
-  });
-  const latest = (t: DocumentType) => docs.find((d) => d.docType === t);
-  const fromDoc = (key: string, label: string, scope: WorkerCheck["scope"], appliesTo: string, explanation: string, t: DocumentType): WorkerCheck => {
-    const d = latest(t);
-    const status = docStatus(d);
-    return { key, label, scope, appliesTo, explanation, status, statusLabel: STATUS_LABEL[status],
-      checkedAt: status === "CHECKED" || status === "EXPIRED" ? iso(d?.verifiedAt ?? null) : null,
-      expiresAt: iso(d?.expiryDate ?? null), nextAction: NEXT[status] ?? null };
-  };
-  const notApplicable = (key: string, label: string, appliesTo: string, reason: string): WorkerCheck => ({
-    key, label, scope: "SERVICE", appliesTo, explanation: reason, status: "NOT_APPLICABLE", statusLabel: STATUS_LABEL.NOT_APPLICABLE,
-    checkedAt: null, expiresAt: null, nextAction: null,
-  });
-
-  const contactOk = user.emailVerified && user.phoneVerified;
-  const declared = !!(profile?.declarationStatement && profile?.ndisCodeAccepted);
-  const rtw: CheckStatus = profile?.rightToWork
-    ? (profile.visaExpiry && profile.visaExpiry.getTime() < Date.now() ? "EXPIRED" : "UNDER_REVIEW")
-    : "NOT_SUBMITTED";
-
-  const checks: WorkerCheck[] = [
-    { key: "contact", label: "Email and mobile", scope: "CORE", appliesTo: "All workers",
-      explanation: "Email and mobile confirmation does not establish identity.",
-      status: contactOk ? "CHECKED" : "NOT_SUBMITTED", statusLabel: STATUS_LABEL[contactOk ? "CHECKED" : "NOT_SUBMITTED"],
-      checkedAt: null, expiresAt: null, nextAction: contactOk ? null : "Worker to confirm both contact channels" },
-    fromDoc("identity", "Identity", "CORE", "All workers", `Identity verification service or documented identity review. ${SCOPE_NOTE}`, "PHOTO_ID"),
-    fromDoc("ndis_screening", "NDIS Worker Screening", "CORE", "All NDIS workers using Shiftify", "Current status through an authorised screening route. A pending application or uploaded card alone does not complete the check.", "NDIS_SCREENING"),
-    { key: "banning_orders", label: "NDIS and aged care banning orders", scope: "CORE", appliesTo: "All workers",
-      explanation: "Relevant official registers and review of possible matches. Possible matches require human review. Restrictions depend on the order.",
-      status: "UNDER_REVIEW", statusLabel: STATUS_LABEL.UNDER_REVIEW, checkedAt: null, expiresAt: null,
-      nextAction: "Register search is recorded by an authorised Shiftify reviewer" },
-    { key: "right_to_work", label: "Right to work", scope: "CORE", appliesTo: "Workers seeking work",
-      explanation: `Permitted evidence review including visa conditions where applicable. ${SCOPE_NOTE}`,
-      status: rtw, statusLabel: STATUS_LABEL[rtw], checkedAt: null, expiresAt: iso(profile?.visaExpiry ?? null), nextAction: NEXT[rtw] ?? null },
-    fromDoc("first_aid", "First Aid", "CORE", "Direct support workers", `Issuer or reliable certificate validation. ${SCOPE_NOTE}`, "FIRST_AID"),
-    fromDoc("cpr", "CPR", "CORE", "Direct support workers", `Issuer or reliable certificate validation. ${SCOPE_NOTE}`, "CPR"),
-    { key: "declaration", label: "Worker conduct and accuracy declaration", scope: "CORE", appliesTo: "All workers",
-      explanation: `Recorded worker acknowledgement. ${SCOPE_NOTE}`,
-      status: declared ? "CHECKED" : "NOT_SUBMITTED", statusLabel: STATUS_LABEL[declared ? "CHECKED" : "NOT_SUBMITTED"],
-      checkedAt: null, expiresAt: null, nextAction: declared ? null : "Worker to accept the current declaration" },
-    isChildRelated(profile?.ageGroupsSupported)
-      ? fromDoc("wwcc", "Working with Children", "SERVICE", "Child-related work", "Relevant state or territory check and work category. An expired check restricts child-related work only.", "WWCC")
-      : notApplicable("wwcc", "Working with Children", "Child-related work", "Not offering child-related work."),
-    profile?.canTransportParticipants
-      ? fromDoc("driver_licence", "Driver licence", "SERVICE", "Driving participants", `Appropriate licence evidence review. ${SCOPE_NOTE}`, "DRIVERS_LICENCE")
-      : notApplicable("driver_licence", "Driver licence", "Driving participants", "Not offering participant transport."),
-    profile?.canTransportParticipants
-      ? fromDoc("vehicle_insurance", "Vehicle and insurance", "SERVICE", "Driving participants", `Evidence covering participant transport. ${SCOPE_NOTE}`, "VEHICLE_INSURANCE")
-      : notApplicable("vehicle_insurance", "Vehicle and insurance", "Driving participants", "Not offering participant transport."),
-    profile?.abn
-      ? fromDoc("abn", "ABN", "SERVICE", "Independent contracting", `Australian Business Register record. ${SCOPE_NOTE} An ABN does not determine employment classification.`, "ABN_CONFIRMATION")
-      : notApplicable("abn", "ABN", "Independent contracting", "Not contracting independently."),
-    profile?.abn
-      ? fromDoc("liability_insurance", "Professional and public liability insurance", "SERVICE", "Independent contracting", `Policy holder scope and currency review. ${SCOPE_NOTE}`, "PUBLIC_LIABILITY_INSURANCE")
-      : notApplicable("liability_insurance", "Professional and public liability insurance", "Independent contracting", "Not contracting independently."),
-  ];
-
-  const core = checks.filter((c) => c.scope === "CORE");
-  const coreComplete = core.every((c) => c.status === "CHECKED");
-  // Locked document policy: an admin rejection (MORE_INFO_NEEDED) has no effect on marketplace access, so it
-  // neither restricts new work nor reports a service as restricted.
-  const blocking = checks.filter((c) => ["EXPIRED", "SUSPENDED", "REVOKED", "UNABLE_TO_VERIFY"].includes(c.status) && c.scope === "CORE");
-  const restrictedServices = checks.filter((c) => c.scope === "SERVICE" && !["CHECKED", "NOT_APPLICABLE", "MORE_INFO_NEEDED"].includes(c.status)).map((c) => c.appliesTo);
-  const expiringSoon = checks.filter((c) => c.expiresAt && new Date(c.expiresAt).getTime() - Date.now() < 30 * DAY && c.status === "CHECKED").map((c) => c.label);
-
+function evaluate(worker: LoadedWorker, scope: CheckScope = {}) {
+  const checks = requiredDefinitions(worker.config, scope).map((d) => worker.checks.get(d.id) as WorkerCheck);
+  const missing = checks.filter((c) => c.status !== "CHECKED");
   return {
-    worker: { id: user.id, name: user.name, avatarUrl: user.avatarUrl },
-    summary: coreComplete ? "Required checks complete" : blocking.length > 0 ? "New work restricted" : "Checks in progress",
-    coreComplete,
-    newWorkRestricted: blocking.length > 0,
-    restrictedServices: [...new Set(restrictedServices)],
-    expiringSoon,
     checks,
-    snapshotHash: hashChecks(checks),
+    missing: missing.map((c) => c.label),
+    ready: missing.length === 0,
+    completed: checks.length - missing.length,
+    total: checks.length,
+    summary: missing.length === 0 ? "Required checks complete" : "Checks need attention",
+    snapshotHash: fingerprint(checks.map((c) => ({ id: c.key, status: c.status, version: c.version, expiresAt: c.expiresAt }))),
   };
 }
 
-function hashChecks(checks: WorkerCheck[]): string {
-  return createHash("sha256").update(JSON.stringify(checks.map((c) => [c.key, c.status, c.expiresAt]))).digest("hex").slice(0, 32);
+export async function getWorkerChecks(workerUserId: string, scope: CheckScope = {}) {
+  const worker = await loadWorker(workerUserId);
+  return {
+    worker: { id: worker.id, name: worker.name, avatarUrl: worker.avatarUrl },
+    requirements: worker.config,
+    ...evaluate(worker, scope),
+  };
 }
+
+// ── Worker: submit, service requirements, request a review ───────────────────
+
+async function writeCheck(input: {
+  workerUserId: string; checkId: string; from: CheckStatus; to: CheckStatus; reason: string;
+  actorUserId: string; actorLabel: string;
+  data: {
+    checkedAt?: Date | null; expiresAt?: Date | null; reviewerUserId?: string | null; reviewerName?: string | null;
+    reason?: string | null; requiresReplacement?: boolean; documentId?: string | null; consentAt?: Date | null; submittedAt?: Date | null;
+  };
+}) {
+  const { workerUserId, checkId, to, data } = input;
+  await prisma.$transaction([
+    prisma.workerCheckRecord.upsert({
+      where: { workerUserId_checkId: { workerUserId, checkId } },
+      create: { workerUserId, checkId, status: to, version: 1, ...data },
+      update: { status: to, version: { increment: 1 }, ...data },
+    }),
+    prisma.workerCheckAudit.create({
+      data: {
+        workerUserId, checkId, fromStatus: input.from, toStatus: to, reason: input.reason,
+        actorUserId: input.actorUserId, actorLabel: input.actorLabel,
+      },
+    }),
+  ]);
+}
+
+export async function submitCheck(workerUserId: string, checkId: string, input: { consent?: boolean; documentId?: string | null }) {
+  if (!findDefinition(checkId)) throw new NotFoundError("Unknown check");
+  if (input.consent !== true) throw new BadRequestError("Confirm that you authorise the described check before submitting.");
+  const worker = await loadWorker(workerUserId);
+  const current = worker.checks.get(checkId) as WorkerCheck;
+  if (current.status === "SUBMITTED" || current.status === "UNDER_REVIEW") {
+    throw new BadRequestError("This submission is already waiting for review. Submission does not establish verification.");
+  }
+  if (input.documentId) {
+    const document = await prisma.document.findFirst({
+      where: { id: input.documentId, userId: workerUserId, supersededAt: null },
+      select: { id: true },
+    });
+    if (!document) throw new BadRequestError("Choose one of your current uploaded documents as evidence.");
+  }
+  const now = new Date();
+  await writeCheck({
+    workerUserId, checkId, from: current.status, to: "SUBMITTED", reason: "Evidence submitted by the worker",
+    actorUserId: workerUserId, actorLabel: "Worker",
+    data: {
+      checkedAt: null, expiresAt: null, reviewerUserId: null, reviewerName: null, reason: null,
+      requiresReplacement: false, documentId: input.documentId ?? null, consentAt: now, submittedAt: now,
+    },
+  });
+  return getWorkerChecks(workerUserId);
+}
+
+export async function saveRequirements(workerUserId: string, input: Record<string, unknown>) {
+  await loadWorker(workerUserId);
+  const data = {
+    independent: input.independent !== false,
+    ...(Object.fromEntries(SERVICE_FLAGS.map((flag) => [flag, input[flag] === true])) as Record<(typeof SERVICE_FLAGS)[number], boolean>),
+  };
+  await prisma.workerCheckConfig.upsert({ where: { workerUserId }, create: { workerUserId, ...data }, update: data });
+  return getWorkerChecks(workerUserId);
+}
+
+/** Records the request only. The check status does not change. */
+export async function requestCheckReview(workerUserId: string, input: { checkId?: string; reason?: string }) {
+  const checkId = input.checkId || "screening";
+  if (!findDefinition(checkId)) throw new NotFoundError("Unknown check");
+  const reason = (input.reason ?? "").trim().slice(0, 300) || "Worker requested a review";
+  const worker = await loadWorker(workerUserId);
+  const status = (worker.checks.get(checkId) as WorkerCheck).status;
+  await prisma.workerCheckAudit.create({
+    data: { workerUserId, checkId, fromStatus: status, toStatus: status, reason, actorUserId: workerUserId, actorLabel: "Worker" },
+  });
+  return { recorded: true };
+}
+
+// ── Admin review ─────────────────────────────────────────────────────────────
+
+export async function listReviewQueue() {
+  const waiting = await prisma.workerCheckRecord.findMany({
+    where: { status: { in: ["SUBMITTED", "UNDER_REVIEW"] } },
+    orderBy: { submittedAt: "asc" },
+    take: 200,
+  });
+  const workers = await prisma.user.findMany({
+    where: { id: { in: [...new Set(waiting.map((r) => r.workerUserId))] } },
+    select: { id: true, name: true, avatarUrl: true },
+  });
+  return waiting.map((r) => ({
+    worker: workers.find((w) => w.id === r.workerUserId) ?? null,
+    checkId: r.checkId,
+    label: findDefinition(r.checkId)?.label ?? r.checkId,
+    status: r.status as CheckStatus,
+    statusLabel: STATUS_LABEL[r.status as CheckStatus],
+    submittedAt: iso(r.submittedAt),
+    documentId: r.documentId,
+  }));
+}
+
+export async function getWorkerChecksForReviewer(workerUserId: string) {
+  const [checks, history] = await Promise.all([
+    getWorkerChecks(workerUserId),
+    prisma.workerCheckAudit.findMany({ where: { workerUserId }, orderBy: { createdAt: "desc" }, take: 50 }),
+  ]);
+  return {
+    ...checks,
+    history: history.map((h) => ({ ...h, label: findDefinition(h.checkId)?.label ?? h.checkId })),
+  };
+}
+
+export async function reviewCheck(
+  adminUserId: string, workerUserId: string, checkId: string,
+  input: { result?: string; reason?: string; expiresAt?: string | null },
+) {
+  const definition = findDefinition(checkId);
+  if (!definition) throw new NotFoundError("Unknown check");
+  if (adminUserId === workerUserId) throw new ForbiddenError("You can't review your own checks.");
+  const result = input.result as ReviewResult;
+  if (!REVIEW_RESULTS.includes(result)) throw new BadRequestError("Choose a review result.");
+  const reason = (input.reason ?? "").trim();
+  if (!reason || reason.length > 300) throw new BadRequestError("Enter a review reason of up to 300 characters.");
+
+  const worker = await loadWorker(workerUserId);
+  const current = worker.checks.get(checkId) as WorkerCheck;
+  if (result === "CHECKED" && current.needsNewEvidence) {
+    throw new BadRequestError("Replacement evidence must be submitted before this check can be completed.");
+  }
+  let expiresAt: Date | null = null;
+  if (result === "CHECKED" && definition.hasExpiry) {
+    expiresAt = input.expiresAt ? new Date(input.expiresAt) : null;
+    if (!expiresAt || Number.isNaN(expiresAt.getTime()) || expiresAt <= new Date()) {
+      throw new BadRequestError(checkId === "banning" ? "Enter a future review due date." : "Enter a future valid-until date.");
+    }
+  }
+  const admin = await prisma.user.findUnique({ where: { id: adminUserId }, select: { name: true } });
+  await writeCheck({
+    workerUserId, checkId, from: current.status, to: result, reason,
+    actorUserId: adminUserId, actorLabel: admin?.name ?? "Reviewer",
+    data: {
+      reason,
+      requiresReplacement: current.needsNewEvidence || result === "REVOKED",
+      reviewerUserId: adminUserId,
+      reviewerName: admin?.name ?? "Reviewer",
+      // A later non-Checked result keeps the earlier expiry so the history stays readable.
+      ...(result === "CHECKED" ? { checkedAt: new Date(), expiresAt } : {}),
+    },
+  });
+  return getWorkerChecksForReviewer(workerUserId);
+}
+
+// ── Engagers ─────────────────────────────────────────────────────────────────
 
 // Workers this engager actually deals with: applicants to their requests, people they invited, saved or assigned.
 async function engagedWorkerIds(engagerUserId: string): Promise<string[]> {
-  const [apps, invites, saved, assigned] = await Promise.all([
+  const [apps, invites, saved, assigned, team] = await Promise.all([
     prisma.jobApplication.findMany({ where: { job: { postedByUserId: engagerUserId } }, select: { applicantUserId: true }, take: 500 }),
     prisma.jobInvite.findMany({ where: { invitedByUserId: engagerUserId }, select: { invitedUserId: true }, take: 500 }),
     prisma.savedProfessional.findMany({ where: { ownerUserId: engagerUserId }, select: { professionalUserId: true }, take: 500 }),
     prisma.supportRequest.findMany({ where: { postedByUserId: engagerUserId, assignedWorkerUserId: { not: null } }, select: { assignedWorkerUserId: true }, take: 500 }),
+    prisma.user.findMany({ where: { parentUserId: engagerUserId }, select: { id: true }, take: 500 }),
   ]);
   const ids = new Set<string>([
     ...apps.map((a) => a.applicantUserId), ...invites.map((i) => i.invitedUserId),
     ...saved.map((s) => s.professionalUserId), ...assigned.map((a) => a.assignedWorkerUserId as string),
+    ...team.map((t) => t.id),
   ]);
   const workers = await prisma.user.findMany({ where: { id: { in: [...ids] }, roles: { some: { role: "SUPPORT_WORKER" } } }, select: { id: true } });
   return workers.map((w) => w.id);
@@ -177,86 +321,153 @@ async function assertCanView(engagerUserId: string, workerUserId: string) {
   if (!ids.includes(workerUserId)) throw new ForbiddenError("You can view checks only for workers connected to your requests, invitations or saved list.");
 }
 
-export async function listWorkerChecks(engagerUserId: string) {
-  const ids = await engagedWorkerIds(engagerUserId);
-  const out = [];
-  for (const id of ids.slice(0, 100)) {
-    const c = await getWorkerChecks(id);
-    const review = await latestReview(engagerUserId, id);
-    out.push({ worker: c.worker, summary: c.summary, coreComplete: c.coreComplete, newWorkRestricted: c.newWorkRestricted, restrictedServices: c.restrictedServices, lastReview: review ? { ...review, stale: review.snapshotHash !== c.snapshotHash } : null });
-  }
-  return out;
+const SUBMITTED_DOC_SELECT = { id: true, docType: true, title: true, uploadedAt: true, expiryDate: true } as const;
+
+/** Connected workers with their check summary and how many documents they have uploaded. */
+export async function listWorkerDocuments(engagerUserId: string) {
+  const ids = (await engagedWorkerIds(engagerUserId)).slice(0, 100);
+  const [workers, counts] = await Promise.all([
+    loadWorkers(ids),
+    prisma.document.groupBy({ by: ["userId"], where: { userId: { in: ids }, supersededAt: null }, _count: { _all: true } }),
+  ]);
+  return [...workers.values()]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((w) => {
+      const { ready, summary, missing } = evaluate(w);
+      return {
+        worker: { id: w.id, name: w.name, avatarUrl: w.avatarUrl },
+        documentCount: counts.find((c) => c.userId === w.id)?._count._all ?? 0,
+        ready, summary, missing,
+      };
+    });
 }
 
-export async function getWorkerChecksForEngager(engagerUserId: string, workerUserId: string) {
+/** Strips the evidence reference: engagers get the summary, never the file behind it. */
+const forEngager = ({ documentId: _documentId, reason: _reason, ...check }: WorkerCheck) => check;
+
+export async function getWorkerDocumentsForEngager(engagerUserId: string, workerUserId: string) {
   await assertCanView(engagerUserId, workerUserId);
-  const checks = await getWorkerChecks(workerUserId);
-  const reviews = await db.engagementReview.findMany({ where: { reviewerUserId: engagerUserId, workerUserId }, orderBy: { createdAt: "desc" }, take: 20 });
-  return { ...checks, reviews: reviews.map((r: { snapshotHash: string }) => ({ ...r, stale: r.snapshotHash !== checks.snapshotHash })) };
+  const worker = await loadWorker(workerUserId);
+  const [documents, reviews] = await Promise.all([
+    prisma.document.findMany({ where: { userId: workerUserId, supersededAt: null }, orderBy: { uploadedAt: "desc" }, select: SUBMITTED_DOC_SELECT }),
+    prisma.engagementReview.findMany({ where: { reviewerUserId: engagerUserId, workerUserId }, orderBy: { createdAt: "desc" }, take: 20 }),
+  ]);
+  const current = evaluate(worker);
+  return {
+    worker: { id: worker.id, name: worker.name, avatarUrl: worker.avatarUrl },
+    documents,
+    ...current,
+    checks: current.checks.map(forEngager),
+    reviews: reviews.map(({ checksSnapshot, snapshotHash, ...review }) => ({
+      ...review,
+      stale: !isCurrent(worker, { checksSnapshot, snapshotHash }),
+    })),
+  };
 }
 
-async function latestReview(reviewerUserId: string, workerUserId: string, jobId?: string | null) {
-  return db.engagementReview.findFirst({
-    where: { reviewerUserId, workerUserId, ...(jobId ? { OR: [{ jobId }, { jobId: null }] } : {}) },
-    orderBy: { createdAt: "desc" },
-  });
+function snapshotScope(snapshot: unknown): CheckScope {
+  const scope = snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) ? (snapshot as { scope?: unknown }).scope : null;
+  return scope && typeof scope === "object" ? (scope as CheckScope) : {};
 }
 
-export async function recordEngagementReview(reviewerUserId: string, reviewerRole: UserRole, workerUserId: string, input: { jobId?: string | null; engagingParty?: string; acknowledged?: boolean }) {
+/** A review stays current while the worker is ready and nothing in its recorded scope has changed. */
+function isCurrent(worker: LoadedWorker, review: { checksSnapshot: unknown; snapshotHash: string }) {
+  const now = evaluate(worker, snapshotScope(review.checksSnapshot));
+  return now.ready && now.snapshotHash === review.snapshotHash;
+}
+
+export async function recordEngagementReview(
+  reviewerUserId: string, reviewerRole: UserRole, workerUserId: string,
+  input: { jobId?: string | null; engagingParty?: string; acknowledged?: boolean },
+) {
   await assertCanView(reviewerUserId, workerUserId);
   if (!input.acknowledged) throw new BadRequestError("Confirm the suitability acknowledgement before recording the review.");
   const party = (input.engagingParty ?? "").trim();
-  if (party.length < 2 || party.length > 200) throw new BadRequestError("Enter the engaging person or organisation.");
+  if (!party || party.length > 100) throw new BadRequestError("Enter the engaging person or organisation (up to 100 characters).");
+
+  let scope: CheckScope = {};
   if (input.jobId) {
-    const job = await prisma.supportRequest.findUnique({ where: { id: input.jobId }, select: { postedByUserId: true } });
+    const job = await prisma.supportRequest.findUnique({ where: { id: input.jobId }, select: JOB_SCOPE_SELECT });
     if (!job || job.postedByUserId !== reviewerUserId) throw new ForbiddenError("You can record a review only for your own request.");
+    scope = jobScope(job);
   }
-  const checks = await getWorkerChecks(workerUserId);
-  return db.engagementReview.create({
+  const worker = await loadWorker(workerUserId);
+  const result = evaluate(worker, scope);
+  if (!result.ready) throw new BadRequestError("Resolve the outstanding requirements before recording a completed engagement review.");
+  return prisma.engagementReview.create({
     data: {
       reviewerUserId, reviewerRole, workerUserId, jobId: input.jobId ?? null, engagingParty: party, acknowledged: true,
-      checksSnapshot: checks.checks.map((c) => ({ key: c.key, status: c.status, expiresAt: c.expiresAt })),
-      snapshotHash: checks.snapshotHash,
+      checksSnapshot: { scope: { ...scope }, checks: result.checks.map((c) => ({ key: c.key, status: c.status, expiresAt: c.expiresAt })) },
+      snapshotHash: result.snapshotHash,
     },
   });
 }
 
-// Coordinator individual-worker confirmation gate: a current (non-stale) recorded suitability review is required,
-// and a worker whose core checks are expired, suspended or revoked cannot be confirmed for new work (a rejected document does not block).
-export async function assertEngagementReady(reviewerUserId: string, workerUserId: string, jobId: string) {
-  const checks = await getWorkerChecks(workerUserId);
-  if (checks.newWorkRestricted) {
-    const bad = checks.checks.filter((c) => c.scope === "CORE" && ["EXPIRED", "SUSPENDED", "REVOKED", "UNABLE_TO_VERIFY"].includes(c.status)).map((c) => `${c.label}: ${c.statusLabel}`);
-    throw new ForbiddenError(`This worker can't be confirmed for new work until their checks are current (${bad.join("; ")}).`);
+// ── Blocking (only when ENABLE_WORKER_CHECK_GATES=true) ──────────────────────
+
+const JOB_SCOPE_SELECT = {
+  postedByUserId: true, title: true, description: true, category: true, subcategory: true,
+  selectedTasks: true, workerPreferences: true, travelRequired: true,
+} as const;
+
+type ScopedJob = {
+  title: string; description: string; category: string; subcategory: string | null;
+  selectedTasks: unknown; workerPreferences: unknown; travelRequired: string | null;
+};
+
+function jobScope(job: ScopedJob): CheckScope {
+  // "No transport needed" must not require a licence, so only affirmative transport settings are read.
+  const prefs = job.workerPreferences && typeof job.workerPreferences === "object"
+    ? Object.entries(job.workerPreferences as Record<string, unknown>).filter(([, v]) => v !== false && v !== null && v !== "" && v !== "NO")
+    : [];
+  const travel = job.travelRequired === "PARTICIPANT_TRANSPORT" ? "transport" : null;
+  return { ...CORE_SCOPE, ...requestScope([job.title, job.description, job.category, job.subcategory, job.selectedTasks, prefs, travel]) };
+}
+
+const blocked = (message: string) => new ApiError(403, "WORKER_CHECKS_REQUIRED", message);
+
+async function scopeForJob(jobId?: string): Promise<CheckScope> {
+  if (!jobId) return {};
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: JOB_SCOPE_SELECT });
+  return job ? jobScope(job) : {};
+}
+
+/**
+ * Worker's own gate. With a jobId only that request's requirements apply; without one (publishing a profile,
+ * offering availability) every advertised service must be cleared.
+ */
+export async function assertWorkerChecksReady(workerUserId: string, jobId?: string) {
+  if (!workerCheckGatesOn()) return;
+  const result = evaluate(await loadWorker(workerUserId), await scopeForJob(jobId));
+  if (!result.ready) {
+    throw blocked(`Complete required checks first. Your required checks are incomplete or no longer current: ${result.missing.join(", ")}. Open Documents & Checks.`);
   }
-  const review = await latestReview(reviewerUserId, workerUserId, jobId);
-  if (!review) throw new BadRequestError("Record an engagement suitability review for this worker before confirming them.");
-  if (review.snapshotHash !== checks.snapshotHash) throw new BadRequestError("This worker's checks changed since your last engagement review. Review them again before confirming.");
 }
 
-// ── Plain document list (2026-11-30) ─────────────────────────────────────────
-// Documents are submit-only, so the routes serve what each connected worker has uploaded, with no
-// statuses or restrictions. Files open only from an application (jobs/applicant-documents.service).
-// The check and review functions above are kept but are no longer used by any route or gate.
-const SUBMITTED_DOC_SELECT = { id: true, docType: true, title: true, uploadedAt: true, expiryDate: true } as const;
-
-export async function listWorkerDocuments(engagerUserId: string) {
-  const ids = (await engagedWorkerIds(engagerUserId)).slice(0, 100);
-  const [workers, counts] = await Promise.all([
-    prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, avatarUrl: true }, orderBy: { name: "asc" } }),
-    prisma.document.groupBy({ by: ["userId"], where: { userId: { in: ids }, supersededAt: null }, _count: { _all: true } }),
-  ]);
-  return workers.map((worker) => ({ worker, documentCount: counts.find((c) => c.userId === worker.id)?._count._all ?? 0 }));
-}
-
-export async function getWorkerDocumentsForEngager(engagerUserId: string, workerUserId: string) {
-  await assertCanView(engagerUserId, workerUserId);
-  const worker = await prisma.user.findUnique({ where: { id: workerUserId }, select: { id: true, name: true, avatarUrl: true } });
-  if (!worker) throw new NotFoundError("Worker not found");
-  const documents = await prisma.document.findMany({
-    where: { userId: workerUserId, supersededAt: null },
-    orderBy: { uploadedAt: "desc" },
-    select: SUBMITTED_DOC_SELECT,
+/** An engager offering or confirming work for an individual worker: checks ready and a current suitability review. */
+export async function assertEngagementReady(reviewerUserId: string, workerUserId: string, jobId: string) {
+  if (!workerCheckGatesOn()) return;
+  const worker = await loadWorker(workerUserId);
+  const result = evaluate(worker, await scopeForJob(jobId));
+  if (!result.ready) {
+    throw blocked(`Required worker checks need attention. ${worker.name} can't proceed while these need attention: ${result.missing.join(", ")}.`);
+  }
+  const reviews = await prisma.engagementReview.findMany({
+    where: { reviewerUserId, workerUserId, OR: [{ jobId }, { jobId: null }] },
+    orderBy: { createdAt: "desc" },
+    take: 20,
   });
-  return { worker, documents };
+  if (!reviews.some((review) => isCurrent(worker, review))) {
+    throw new ApiError(403, "ENGAGEMENT_REVIEW_REQUIRED", `Record an engagement suitability review for ${worker.name} before continuing.`);
+  }
+}
+
+/** For discovery lists: the subset of these workers who may be shown. Everyone, while blocking is off. */
+export async function visibleWorkerIds(workerUserIds: string[]): Promise<string[]> {
+  if (!workerCheckGatesOn()) return workerUserIds;
+  const workers = await loadWorkers(workerUserIds);
+  return workerUserIds.filter((id) => {
+    const worker = workers.get(id);
+    return !!worker && evaluate(worker).ready;
+  });
 }

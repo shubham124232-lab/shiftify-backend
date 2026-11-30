@@ -4,8 +4,9 @@ import { requireAuth } from "../../middleware/auth.middleware";
 import { requireAdmin, requireSuperAdmin } from "../../middleware/role.middleware";
 import * as ctrl from "./admin.controller";
 import * as offers from "../subscriptions/billing-offers.service";
+import * as workerChecks from "../worker-checks/worker-checks.service";
 import { success } from "../../utils/response";
-import { BadRequestError } from "../../lib/errors";
+import { BadRequestError, UnauthorizedError } from "../../lib/errors";
 
 const router = Router();
 
@@ -39,6 +40,14 @@ router.patch("/listings/:id/status", asyncHandler(ctrl.updateListingStatus));
 router.get("/documents/:id/view",    asyncHandler(ctrl.viewDocument));
 // Hidden 2026-11-30: documents are submit-only, nobody verifies them. Handler and service are kept.
 // router.patch("/documents/:id/verify", asyncHandler(ctrl.verifyDocument));
+
+// ── Worker Checks review (client demo sites, Nov 2026). Reviewers can't review their own checks. ──
+router.get("/worker-checks",           asyncHandler(async (_req, res) => success(res, { queue: await workerChecks.listReviewQueue() })));
+router.get("/worker-checks/:workerId", asyncHandler(async (req, res) => success(res, await workerChecks.getWorkerChecksForReviewer(req.params.workerId))));
+router.post("/worker-checks/:workerId/:checkId/review", asyncHandler(async (req, res) => {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, await workerChecks.reviewCheck(req.user.id, req.params.workerId, req.params.checkId, req.body ?? {}));
+}));
 
 // ── Sales codes, salesperson wallets, payments (Provider guide 5 Nov 2026) ───
 router.get("/sales-codes",                    asyncHandler(async (_req, res) => success(res, { codes: await offers.adminListSalesCodes() })));

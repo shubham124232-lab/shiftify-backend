@@ -2593,3 +2593,53 @@ model EngagementReview {
   @@index([reviewerUserId, workerUserId])
   @@index([jobId])
 }
+
+// Worker Checks (client demo sites, Nov 2026). One reviewer-recorded result per worker and check.
+// "CHECKED" on a reviewed check is only ever set by an authorised Shiftify reviewer.
+model WorkerCheckRecord {
+  id                  String    @id @default(uuid())
+  workerUserId        String
+  checkId             String
+  status              String    @default("NOT_SUBMITTED")
+  version             Int       @default(0)
+  documentId          String?
+  consentAt           DateTime?
+  submittedAt         DateTime?
+  checkedAt           DateTime?
+  expiresAt           DateTime?
+  reviewerUserId      String?
+  reviewerName        String?
+  reason              String?
+  requiresReplacement Boolean   @default(false)
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@unique([workerUserId, checkId])
+  @@index([status])
+}
+
+model WorkerCheckAudit {
+  id           String   @id @default(uuid())
+  workerUserId String
+  checkId      String
+  fromStatus   String
+  toStatus     String
+  reason       String
+  actorUserId  String
+  actorLabel   String
+  createdAt    DateTime @default(now())
+
+  @@index([workerUserId, createdAt])
+}
+
+// The worker's own "Work and service requirements" choices.
+model WorkerCheckConfig {
+  workerUserId  String   @id
+  independent   Boolean  @default(true)
+  children      Boolean  @default(false)
+  transport     Boolean  @default(false)
+  professional  Boolean  @default(false)
+  specialist    Boolean  @default(false)
+  qualification Boolean  @default(false)
+  updatedAt     DateTime @updatedAt
+}

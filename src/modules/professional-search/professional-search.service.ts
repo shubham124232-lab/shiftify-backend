@@ -11,6 +11,7 @@ import { prisma } from "../../lib/prisma";
 import { ApiError, ForbiddenError, NotFoundError, BadRequestError, ConflictError } from "../../lib/errors";
 import { cancellationRate } from "../jobs/job-scoring";
 import { workerAudienceWhere, toFirstNameInitial, maskLocation } from "../workers/worker-visibility";
+import { visibleWorkerIds } from "../worker-checks/worker-checks.service";
 import { hasActiveAddOn } from "../subscriptions/subscription.service";
 import { missingRequiredDocs } from "../../middleware/marketplace.middleware";
 import { assertCoordinatorPermission } from "../coordinator-connections/coordinator-connection.service";
@@ -252,7 +253,8 @@ async function searchWorkers(
     },
   });
 
-  let filtered = candidates;
+  const visible = new Set(await visibleWorkerIds(candidates.map((w) => w.userId)));
+  let filtered = candidates.filter((w) => visible.has(w.userId));
   if (filters.service) filtered = filtered.filter((w) => includesCI(w.servicesOffered, filters.service!));
   if (filters.language) filtered = filtered.filter((w) => includesCI(w.languagesSpoken, filters.language!));
   if (filters.highIntensityExperience) filtered = filtered.filter((w) => Array.isArray(w.highIntensitySkills) && w.highIntensitySkills.length > 0);

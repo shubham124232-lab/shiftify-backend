@@ -5,6 +5,7 @@
 import { prisma } from "../../lib/prisma";
 import { NotFoundError } from "../../lib/errors";
 import { toFirstNameInitial, maskLocation } from "../workers/worker-visibility";
+import { visibleWorkerIds } from "../worker-checks/worker-checks.service";
 
 export async function getPublicProfile(viewerUserId: string, subjectUserId: string) {
   const user = await prisma.user.findUnique({
@@ -46,7 +47,8 @@ export async function getPublicProfile(viewerUserId: string, subjectUserId: stri
 
   const isSelf = viewerUserId === subjectUserId;
   // A worker who paused their profile (Window 14) is not discoverable; only people they are already working with can open it.
-  const workerListed = !!user.workerProfile?.isPubliclyListed && user.workerProfile.visibleTo !== "PAUSED";
+  const workerListed = !!user.workerProfile?.isPubliclyListed && user.workerProfile.visibleTo !== "PAUSED"
+    && (await visibleWorkerIds([subjectUserId])).length === 1;
   const publiclyListed = !!(workerListed || user.providerProfile?.isPubliclyListed || listings.length > 0);
   const hasRelation = async () => !!(await prisma.jobApplication.findFirst({
     where: {

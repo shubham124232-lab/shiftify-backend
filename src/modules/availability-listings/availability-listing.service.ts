@@ -1,6 +1,7 @@
 import { prisma } from "../../lib/prisma";
 import { NotFoundError, ForbiddenError, ApiError } from "../../lib/errors";
 import { hasWorkerBasic } from "../subscriptions/subscription.service";
+import { assertWorkerChecksReady } from "../worker-checks/worker-checks.service";
 import type { CreateAvailabilityListingInput, UpdateAvailabilityListingInput } from "../../validators/availability-listing.schema";
 
 // Support Worker guide (5 Nov 2026): My Schedule is included in Basic. Free or exhausted workers keep their existing
@@ -13,6 +14,7 @@ async function requireBasicToPublish(workerUserId: string) {
 
 export async function createAvailabilityListing(workerUserId: string, data: CreateAvailabilityListingInput) {
   await requireBasicToPublish(workerUserId); // new schedules are created ACTIVE
+  await assertWorkerChecksReady(workerUserId);
   return prisma.availabilityListing.create({
     data: { workerUserId, ...data },
   });
@@ -36,7 +38,10 @@ async function requireOwnedListing(workerUserId: string, id: string) {
 
 export async function updateAvailabilityListing(workerUserId: string, id: string, data: UpdateAvailabilityListingInput) {
   const existing = await requireOwnedListing(workerUserId, id);
-  if (data.status === "ACTIVE" && existing.status !== "ACTIVE") await requireBasicToPublish(workerUserId);
+  if (data.status === "ACTIVE" && existing.status !== "ACTIVE") {
+    await requireBasicToPublish(workerUserId);
+    await assertWorkerChecksReady(workerUserId);
+  }
   return prisma.availabilityListing.update({ where: { id }, data });
 }
 
