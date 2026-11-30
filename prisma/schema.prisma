@@ -669,6 +669,8 @@ model WorkerProfile {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  smsShiftOptIn            Boolean   @default(false)
+  smsShiftOptInAt          DateTime?
 }
 
 // A worker's standing "notify me when a job like this is posted" request —
@@ -1812,6 +1814,7 @@ model PmCase {
   archivedAt           DateTime?
   createdAt            DateTime  @default(now())
   updatedAt            DateTime  @updatedAt
+  authorityReviewAt    DateTime?
 
   @@unique([planManagerUserId, participantUserId])
   @@index([participantUserId])
@@ -1898,6 +1901,7 @@ model CoordinatorParticipantConnection {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  authorityReviewAt DateTime? // participant authority review date; null = no expiry
 
   @@unique([coordinatorUserId, participantUserId])
   @@index([coordinatorUserId, status])
@@ -2448,6 +2452,10 @@ model SupportTicket {
   status      String   @default("OPEN") // OPEN | AWAITING_SUPPORT | RESOLVED | CLOSED
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+  attachmentPath String?
+  attachmentName String?
+  attachmentMime String?
+  attachmentSize Int?
 
   @@index([userId, status])
 }

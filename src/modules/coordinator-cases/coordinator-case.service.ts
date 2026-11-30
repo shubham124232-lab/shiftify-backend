@@ -8,6 +8,7 @@ import { randomUUID } from "crypto";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { BadRequestError, ForbiddenError } from "../../lib/errors";
+import { authorityLapsed } from "../../lib/authority";
 
 const db = prisma;
 
@@ -19,7 +20,7 @@ async function assertCaseAccess(coordinatorUserId: string, participantUserId: st
   const conn = await prisma.coordinatorParticipantConnection.findUnique({
     where: { coordinatorUserId_participantUserId: { coordinatorUserId, participantUserId } },
   });
-  if (!conn || conn.status !== "ACCEPTED" || !conn.canViewInfo) {
+  if (!conn || conn.status !== "ACCEPTED" || !conn.canViewInfo || authorityLapsed(conn)) {
     throw new ForbiddenError("You don't have current authority to view this participant's case workspace.");
   }
 }

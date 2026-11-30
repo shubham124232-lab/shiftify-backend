@@ -8,6 +8,7 @@
 import { offerDeadline } from "../../lib/offer-window";
 import { prisma } from "../../lib/prisma";
 import { notify } from "../../lib/notify";
+import { authorityLapsed, nextAuthorityReview } from "../../lib/authority";
 import { NotFoundError, ForbiddenError, BadRequestError, ConflictError, ApiError } from "../../lib/errors";
 import { subscriptionGated } from "../subscriptions/subscription.service";
 import type { Prisma, PmCase } from "@prisma/client";
@@ -46,6 +47,7 @@ export async function requirePmPermission(pmUserId: string, participantUserId: s
   const c = await caseFor(pmUserId, participantUserId);
   if (!c || c.permissionStatus !== "APPROVED") throw new ForbiddenError("The participant hasn't approved access for this case yet. Pending authority doesn't unlock private information or sourcing.");
   if (!cleanPerms(c.approvedPermissions).includes(perm)) throw new ForbiddenError(`The participant hasn't approved "${PM_PERMISSION_LABELS[perm]}" for this case.`);
+  if (authorityLapsed(c)) throw new ForbiddenError(`Current participant authority and "${PM_PERMISSION_LABELS[perm]}" permission are required. The authority review date has passed, so request the participant's approval again.`);
   return c;
 }
 
@@ -66,7 +68,7 @@ export async function listCases(pmUserId: string) {
   const caseBy = new Map(cases.map((c) => [c.participantUserId, c]));
   return conns.map((c) => {
     const k = caseBy.get(c.clientUserId);
-    const approved = k?.permissionStatus === "APPROVED";
+    const approved = k?.permissionStatus === "APPROVED" && !authorityLapsed(k);
     return {
       connectionId: c.id,
       connectionStatus: c.status,
@@ -84,6 +86,8 @@ export async function listCases(pmUserId: string) {
       fundingRoute: approved ? k?.fundingRoute ?? null : null,
       openReferrals: openBy.get(c.clientUserId) ?? 0,
       archived: !!k?.archivedAt,
+      authorityReviewAt: k?.authorityReviewAt ?? null,
+      authorityLapsed: !!k && authorityLapsed(k),
     };
   });
 }
@@ -105,8 +109,9 @@ export async function saveCase(pmUserId: string, participantUserId: string, inpu
   if (requested.length === 0) throw new BadRequestError("Choose at least one permission to request.");
   if (requested.includes("SOURCE") && !input.sourcingAuthority) throw new BadRequestError("Record explicit sourcing authority before requesting the Source permission. Plan management alone does not confer sourcing authority.");
   const existing = await caseFor(pmUserId, participantUserId);
-  const approved = existing?.permissionStatus === "APPROVED" ? cleanPerms(existing.approvedPermissions) : [];
-  const needsApproval = !existing || existing.permissionStatus !== "APPROVED" || requested.some((p) => !approved.includes(p));
+  const current = !!existing && existing.permissionStatus === "APPROVED" && !authorityLapsed(existing);
+  const approved = current ? cleanPerms(existing!.approvedPermissions) : [];
+  const needsApproval = !current || requested.some((p) => !approved.includes(p));
   const data = {
     preferredName: input.preferredName?.trim() || null,
     area: input.area?.trim() || null,
@@ -155,7 +160,7 @@ export async function connectParticipant(pmUserId: string, email: string, input:
 export async function getCase(pmUserId: string, participantUserId: string) {
   const c = await caseFor(pmUserId, participantUserId);
   if (!c) throw new NotFoundError("Case not found");
-  const approved = c.permissionStatus === "APPROVED";
+  const approved = c.permissionStatus === "APPROVED" && !authorityLapsed(c);
   const participant = await prisma.user.findUnique({ where: { id: participantUserId }, select: { id: true, name: true, defaultSuburb: true } });
   const referrals = approved ? await prisma.supportRequest.findMany({
     where: { postedByUserId: pmUserId, forParticipantUserId: participantUserId },
@@ -209,6 +214,7 @@ export async function listMyPmCases(participantUserId: string) {
     requestedPermissions: cleanPerms(c.requestedPermissions),
     approvedPermissions: cleanPerms(c.approvedPermissions),
     sourcingAuthority: c.sourcingAuthority,
+    authorityReviewAt: c.authorityReviewAt,
     updatedAt: c.updatedAt,
   }));
 }
@@ -229,7 +235,7 @@ export async function respondToPmCase(participantUserId: string, caseId: string,
   const requested = cleanPerms(c.requestedPermissions);
   const chosen = permissions ? cleanPerms(permissions).filter((p) => requested.includes(p)) : requested;
   if (chosen.length === 0) throw new BadRequestError("Choose at least one permission to approve, or decline the request.");
-  const updated = await db.pmCase.update({ where: { id: c.id }, data: { permissionStatus: "APPROVED", approvedPermissions: chosen, approvedAt: new Date(), revokedAt: null } });
+  const updated = await db.pmCase.update({ where: { id: c.id }, data: { permissionStatus: "APPROVED", approvedPermissions: chosen, approvedAt: new Date(), authorityReviewAt: nextAuthorityReview(), revokedAt: null } });
   await prisma.planManagerConnection.updateMany({ where: { planManagerUserId: c.planManagerUserId, clientUserId: participantUserId, status: "PENDING" }, data: { status: "ACCEPTED" } });
   void notify.sendPushNotification(c.planManagerUserId, "Participant approved access", "A participant approved your requested permissions. The case is now open.", { caseId }, "PM_CONNECTION_ACCEPTED");
   return updated;

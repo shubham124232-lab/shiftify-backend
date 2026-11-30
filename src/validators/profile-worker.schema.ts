@@ -172,6 +172,7 @@ const workerProfileBaseSchema = z.object({
     scheduledPending:      z.boolean().optional(),
   }).optional().nullable(),
   seekingPlanManager:        z.boolean().optional(),
+  smsShiftOptIn:             z.boolean().optional(), // "Receive shift-specific SMS"; the server records when
   // Capacity
   maxWeeklyHours:            z.number().int().min(0).max(168).optional(),
   maxConcurrentJobs:         z.number().int().min(0).max(50).optional(),

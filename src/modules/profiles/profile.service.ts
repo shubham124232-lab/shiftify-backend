@@ -143,6 +143,10 @@ export async function upsertWorkerProfile(userId: string, data: WorkerProfileInp
   }
 
   // Start/clear the 24h "Available Now" window whenever the toggle changes.
+  if (typeof profileData.smsShiftOptIn === "boolean" && profileData.smsShiftOptIn !== (existing?.smsShiftOptIn ?? false)) {
+    (profileData as Record<string, unknown>).smsShiftOptInAt = profileData.smsShiftOptIn ? new Date() : null;
+  }
+
   if ("isAvailableNow" in profileData) {
     if (profileData.isAvailableNow && !(await hasWorkerBasic(userId))) {
       throw new ApiError(

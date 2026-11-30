@@ -11,6 +11,7 @@ import {
 import { notify } from "../../lib/notify";
 import { canAccessMarketplace, missingRequiredDocs } from "../../middleware/marketplace.middleware";
 import { assertEngagementReady, assertWorkerChecksReady } from "../worker-checks/worker-checks.service";
+import { authorityLapsed } from "../../lib/authority";
 import {
   subscriptionGated, getActiveBasePlanKey, hasUnconsumedShiftPass, consumeShiftPass,
   introductoryActionsUsed, incrementIntroductoryActions, INTRODUCTORY_ACTION_LIMIT, hasActiveAddOn,
@@ -1198,9 +1199,9 @@ async function resolveJobViewerRelation(
       });
       const connected = managed ? null : await prisma.coordinatorParticipantConnection.findFirst({
         where:  { coordinatorUserId: userId, participantUserId: job.forParticipantUserId, status: "ACCEPTED", canViewInfo: true },
-        select: { id: true },
+        select: { id: true, authorityReviewAt: true },
       });
-      if (managed || connected) return "MANAGER";
+      if (managed || (connected && !authorityLapsed(connected))) return "MANAGER";
     }
     if (activeRole === "PLAN_MANAGER") {
       const conn = await prisma.planManagerConnection.findFirst({
@@ -1228,10 +1229,10 @@ async function resolveCoordinatorViewerPermissions(
   if (!participantId || participantId === userId || job.postedByUserId !== userId) return all;
   const conn = await prisma.coordinatorParticipantConnection.findUnique({
     where:  { coordinatorUserId_participantUserId: { coordinatorUserId: userId, participantUserId: participantId } },
-    select: { status: true, canShortlist: true, canMessage: true, canConfirmBookings: true, canManageReplacements: true },
+    select: { status: true, authorityReviewAt: true, canShortlist: true, canMessage: true, canConfirmBookings: true, canManageReplacements: true },
   });
   if (!conn) return all;
-  const ok = conn.status === "ACCEPTED";
+  const ok = conn.status === "ACCEPTED" && !authorityLapsed(conn);
   return {
     canShortlist: ok && conn.canShortlist, canMessage: ok && conn.canMessage,
     canConfirmBookings: ok && conn.canConfirmBookings, canManageReplacements: ok && conn.canManageReplacements,
@@ -1404,6 +1405,22 @@ export async function cancelJob(
   const appStatus = isConfirmedWorker ? ("WITHDRAWN" as const) : ("DECLINED" as const);
   const posterId = job!.postedByUserId;
 
+  // Read before the update below closes these applications.
+  const waiting = isPoster
+    ? await prisma.jobApplication.findMany({ where: { jobId, status: { in: ["INTERESTED", "SHORTLISTED", "SELECTED"] } }, select: { applicantUserId: true } })
+    : [];
+  const notifyWaiting = () => {
+    for (const w of waiting) {
+      void notify.sendPushNotification(
+        w.applicantUserId,
+        "Request cancelled",
+        `"${job!.title}" was cancelled by the person who posted it. Your response is closed.`,
+        { jobId },
+        "JOB_CANCELLED",
+      );
+    }
+  };
+
   // #65 — reliability attribution (before status flips)
   await attributeCancellation(job!, userId, activeRole);
 
@@ -1431,6 +1448,7 @@ export async function cancelJob(
         data:  { status: appStatus },
       }),
     ]);
+    notifyWaiting();
 
     const promotedTier = urgencyFromHoursToStart(hoursToStart);
     const promoted = await prisma.supportRequest.create({
@@ -1473,6 +1491,7 @@ export async function cancelJob(
       data:  { status: appStatus },
     }),
   ]);
+  notifyWaiting();
 
   if (isConfirmedWorker) {
     void notify.sendPushNotification(
@@ -1863,6 +1882,13 @@ export async function applyToJob(
       "ACKNOWLEDGEMENT_REQUIRED",
       "Please confirm you have reviewed this request and are available and able to meet the stated requirements before connecting.",
     );
+  }
+
+  const arrival = input.applicationData?.earliestArrivalAt;
+  if (arrival !== undefined && arrival !== null && arrival !== "") {
+    if (typeof arrival !== "string" || !(new Date(arrival).getTime() > Date.now())) {
+      throw new BadRequestError("Earliest feasible arrival must be a future date and time.");
+    }
   }
 
   const access = await canAccessMarketplace(applicantId, activeRole);

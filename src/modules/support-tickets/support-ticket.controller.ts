@@ -15,8 +15,13 @@ const createTicketSchema = z.object({
 
 export async function createTicket(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  const ticket = await svc.createTicket(req.user.id, parse(createTicketSchema, req.body));
+  const ticket = await svc.createTicket(req.user.id, parse(createTicketSchema, req.body), req.file);
   success(res, { ticket }, 201);
+}
+
+export async function getAttachment(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, await svc.getAttachment(req.user.id, req.params.id));
 }
 
 const replySchema = z.object({ body: z.string().trim().min(1, "Write a reply").max(4000) }).strict();
