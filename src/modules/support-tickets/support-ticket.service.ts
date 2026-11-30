@@ -2,8 +2,15 @@ import { randomInt } from "crypto";
 import { prisma } from "../../lib/prisma";
 import { BadRequestError, NotFoundError } from "../../lib/errors";
 
-export const TICKET_CATEGORIES = ["Account access", "Billing and plan", "Organisation and access", "Staffing requests", "Listings and enquiries", "Documents and compliance", "Something else"] as const;
-export const TICKET_IMPACTS = ["General question", "Minor problem", "Blocking my work", "Urgent"] as const;
+export const TICKET_CATEGORIES = [
+  // Raise a ticket (approved Provider demo)
+  "Account access", "Billing / subscription", "Technical issue", "Profile / documents", "Shift / request issue", "Privacy", "Other",
+  // Billing "Support case" (approved Provider demo)
+  "Billing", "Verification", "Staffing", "Housing",
+  // Support Coordinator Help & Tickets and older tickets
+  "Billing and plan", "Organisation and access", "Staffing requests", "Listings and enquiries", "Documents and compliance", "Participants and authority", "Support requests", "Something else",
+] as const;
+export const TICKET_IMPACTS = ["General question", "Feature not working", "Cannot continue my task", "Minor problem", "Blocking my work", "Urgent"] as const;
 export const TICKET_STATUSES = ["OPEN", "AWAITING_SUPPORT", "RESOLVED", "CLOSED"] as const;
 
 interface CreateTicketInput { subject: string; category: string; impact: string; relatedRef?: string | null; description: string }
