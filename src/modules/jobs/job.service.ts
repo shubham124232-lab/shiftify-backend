@@ -705,7 +705,7 @@ export async function listJobs(
     isRecurring, visibilityTarget, startFrom, startTo, postedWithinHours,
     postedByRole, page, limit, sortBy, savedOnly, includeHidden,
     search, duration, minRate, maxDistanceKm, timeOfDay, participantTransport,
-    ageGroup, workerPreference, qualification,
+    ageGroup, workerPreference, qualification, originSuburb,
   } = filters;
   const skip = (page - 1) * limit;
 
@@ -836,7 +836,9 @@ export async function listJobs(
     ? await prisma.workerProfile.findUnique({ where: { userId }, select: { lat: true, lng: true, suburb: true, postcode: true } })
     : null;
   let origin: { lat: number; lng: number } | null = null;
-  if (workerGeo) {
+  if (workerGeo && originSuburb) {
+    origin = resolveJobCentroid(originSuburb, undefined) as { lat: number; lng: number } | null;
+  } else if (workerGeo) {
     origin = workerGeo.lat != null && workerGeo.lng != null
       ? { lat: workerGeo.lat, lng: workerGeo.lng }
       : (workerGeo.suburb ? resolveJobCentroid(workerGeo.suburb, undefined, workerGeo.postcode ?? undefined) : null) as { lat: number; lng: number } | null;
@@ -923,6 +925,8 @@ export async function listJobs(
     hidden:         bookmarks?.[0]?.hidden ?? false,
     matchSummary:   workerSelf ? computeMatchSummary(rest, workerSelf) : undefined,
     ...(distanceById.has(rest.id) ? { distanceKm: Math.round(distanceById.get(rest.id)!) } : {}),
+    // Support Worker demo "Nearby shifts" map: the public suburb centre, never the request's own coordinates.
+    ...(distanceById.has(rest.id) ? { suburbCentre: resolveJobCentroid(rest.suburb, rest.state) } : {}),
   }));
 
   return { jobs, total, page, limit, pages: Math.ceil(total / limit) };

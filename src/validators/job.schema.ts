@@ -166,6 +166,8 @@ export const jobFiltersSchema = z.object({
   duration:         z.enum(["SHORT","MEDIUM","LONG"]).optional(),
   minRate:          z.coerce.number().min(0).max(9999).optional(),
   maxDistanceKm:    z.coerce.number().min(1).max(2000).optional(),
+  // Support Worker demo "Nearby shifts": measure from this suburb instead of the worker's saved suburb.
+  originSuburb:     z.string().trim().min(2).max(80).optional(),
   timeOfDay:        z.enum(["MORNING","AFTERNOON","EVENING","OVERNIGHT"]).optional(),
   participantTransport: z.coerce.boolean().optional(),
   // SW doc Window 16 — requirement-based filters (read from the request's workerPreferences).
