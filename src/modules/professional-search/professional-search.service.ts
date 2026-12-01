@@ -278,6 +278,7 @@ async function searchWorkers(
     return {
       kind: "SUPPORT_WORKER" as const,
       ...rest,
+      languages: Array.isArray(languagesSpoken) ? languagesSpoken.map(String) : [],
       ...maskLocation({ suburb: w.suburb, state: w.state, postcode, locationDisplay }),
       // Window 14 — the worker's name and rate display choices apply before a Connect exists.
       hourlyRate: rateDisplayMode == null || rateDisplayMode === "PUBLIC" ? w.hourlyRate : null,
@@ -326,6 +327,7 @@ async function searchProviders(
       id: true, userId: true, businessName: true, businessDescription: true, logoUrl: true,
       ndisRegistered: true, coreServices: true, serviceAreas: true, stateCoverage: true,
       currentCapacityStatus: true, abilityToFillUrgentShifts: true,
+      languages: true, continuityModel: true, intakeProcess: true,
       averageRating: true, totalRatings: true, totalCompleted: true, totalCancelledByWorker: true,
       updatedAt: true,
       user: { select: { id: true, name: true, avatarUrl: true } },

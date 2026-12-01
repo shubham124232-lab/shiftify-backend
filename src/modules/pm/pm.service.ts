@@ -8,6 +8,7 @@ import {
 } from "../../lib/errors";
 import { subscriptionGated } from "../subscriptions/subscription.service";
 import { requirePmPermission } from "./pm-workspace.service";
+import { createInvite } from "../job-invites/job-invite.service";
 import type { UserRole, JobCategory, JobUrgency, FundingType, JobStatus } from "@prisma/client";
 import { Prisma } from "@prisma/client";
 import type {
@@ -173,7 +174,31 @@ export async function postReferral(
   input: PostReferralInput,
 ) {
   const data = await referralData(planManagerUserId, activeRole, input);
-  return prisma.supportRequest.create({ data: { postedByUserId: planManagerUserId, ...data }, select: REFERRAL_SELECT });
+  const job = await prisma.supportRequest.create({ data: { postedByUserId: planManagerUserId, ...data }, select: REFERRAL_SELECT });
+  if (input.visibility === "PREFERRED_NETWORK" && !input.asDraft) await inviteNetwork(planManagerUserId, activeRole, job.id);
+  return job;
+}
+
+// Plan Manager demo visibility "Preferred network only" and "Invited professionals only": the referral stays off every
+// board (INVITE_ONLY) and only invited professionals can respond. The chosen option is kept in workerPreferences.reach.
+const INVITE_REACH = ["PREFERRED_NETWORK", "INVITED_ONLY"];
+
+async function preferredNetworkIds(planManagerUserId: string): Promise<string[]> {
+  const rows = await prisma.savedProfessional.findMany({
+    where: { ownerUserId: planManagerUserId, listType: "GENERAL", networkActive: true, professional: { roles: { some: { role: { in: ["SUPPORT_WORKER", "PROVIDER"] } } } } },
+    select: { professionalUserId: true },
+  });
+  return [...new Set(rows.map((r) => r.professionalUserId))];
+}
+
+/** Invites the active preferred network. People already invited (any status) are left as they are. */
+async function inviteNetwork(planManagerUserId: string, activeRole: UserRole, jobId: string) {
+  const invited = new Set((await prisma.jobInvite.findMany({ where: { jobId }, select: { invitedUserId: true } })).map((i) => i.invitedUserId));
+  for (const invitedUserId of await preferredNetworkIds(planManagerUserId)) {
+    if (invited.has(invitedUserId)) continue;
+    // One professional who can't be invited (for example "do not invite") must not stop the others or the publish.
+    await createInvite(jobId, planManagerUserId, activeRole, { invitedUserId }).catch((e) => console.error("Preferred network invite failed", jobId, invitedUserId, e));
+  }
 }
 
 const REFERRAL_SELECT = {
@@ -192,7 +217,9 @@ export async function updateReferral(planManagerUserId: string, activeRole: User
   const data = await referralData(planManagerUserId, activeRole, input);
   // Saving an edit never resumes a paused referral: the pause marker stays on the visibility value.
   if (job.visibilityTarget?.startsWith("PAUSED:")) data.visibilityTarget = `PAUSED:${data.visibilityTarget}`;
-  return prisma.supportRequest.update({ where: { id: jobId }, data, select: REFERRAL_SELECT });
+  const saved = await prisma.supportRequest.update({ where: { id: jobId }, data, select: REFERRAL_SELECT });
+  if (input.visibility === "PREFERRED_NETWORK" && !input.asDraft && !job.visibilityTarget?.startsWith("PAUSED:")) await inviteNetwork(planManagerUserId, activeRole, jobId);
+  return saved;
 }
 
 async function referralData(planManagerUserId: string, activeRole: UserRole, input: PostReferralInput) {
@@ -230,8 +257,12 @@ async function referralData(planManagerUserId: string, activeRole: UserRole, inp
     if (req.ageGroup === "CHILD" && !req.childScreening) throw new BadRequestError("Working with children screening is required for a child participant.");
     if (!input.visibility) throw new BadRequestError("Choose who can see this referral.");
     if (!input.declarations) throw new BadRequestError("Confirm the sharing declarations before publishing.");
+    if (input.visibility === "PREFERRED_NETWORK" && !(await preferredNetworkIds(planManagerUserId)).length) {
+      throw new BadRequestError("Add an active professional to your preferred network first, or choose another visibility option.");
+    }
   }
-  const visibility = ["ALL", "PROVIDERS_ONLY", "WORKERS_ONLY", "VERIFIED"].includes(input.visibility ?? "") ? input.visibility! : "ALL";
+  const reach = INVITE_REACH.includes(input.visibility ?? "") ? input.visibility! : null;
+  const visibility = reach ? "INVITE_ONLY" : ["ALL", "PROVIDERS_ONLY", "WORKERS_ONLY", "VERIFIED"].includes(input.visibility ?? "") ? input.visibility! : "ALL";
 
   return {
       forParticipantUserId: input.participantUserId,
@@ -252,7 +283,7 @@ async function referralData(planManagerUserId: string, activeRole: UserRole, inp
       isRecurring:          !!input.isRecurring,
       recurrencePattern:    input.isRecurring ? ({ days: input.recurrenceDays ?? [], endDate: input.recurrenceEnd ?? null } as Prisma.InputJsonValue) : Prisma.DbNull,
       selectedTasks:        input.tasks?.length ? (input.tasks as Prisma.InputJsonValue) : Prisma.DbNull,
-      workerPreferences:    ({ ...(input.requirements ?? {}), supportType: input.supportType ?? null, discovery: !!input.discovery } as Prisma.InputJsonValue),
+      workerPreferences:    ({ ...(input.requirements ?? {}), supportType: input.supportType ?? null, discovery: !!input.discovery, reach } as Prisma.InputJsonValue),
       internalNote:         input.adminNote?.trim() || null,
   };
 }

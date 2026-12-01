@@ -2042,6 +2042,10 @@ export async function applyToJob(
   if (job!.visibilityTarget === INTERNAL_ONLY) {
     throw new ForbiddenError("This request is only open to the organisation's own team right now.");
   }
+  // Plan Manager referrals posted to the preferred network or invited professionals only.
+  if ((job!.workerPreferences as { reach?: unknown } | null)?.reach && !invitedToJob) {
+    throw new ForbiddenError("This referral is only open to invited professionals.");
+  }
 
   // Max applicants cap (spec: allow poster to limit)
   if (job!.maxApplicants) {
@@ -3065,7 +3069,7 @@ export async function proposeMeetAndGreet(jobId: string, userId: string, input: 
       proposedTimes:    input.proposedTimes as Prisma.InputJsonValue,
       location:         input.location ?? null,
       cost:             input.cost,
-      topics:           input.topics as Prisma.InputJsonValue | undefined,
+      topics:           (input.topicsNote ? [input.topicsNote] : input.topics) as Prisma.InputJsonValue | undefined,
     },
   });
 

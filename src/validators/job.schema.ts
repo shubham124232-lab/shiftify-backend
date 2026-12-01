@@ -332,6 +332,8 @@ export const proposeMeetAndGreetSchema = z.object({
   location:      z.string().max(300).optional(),
   cost:          z.enum(["FREE", "AGREED_RATE", "DISCUSS"]),
   topics:        z.array(z.enum(["SUPPORT_NEEDS", "SCHEDULE", "RATE", "COMPATIBILITY", "QUESTIONS"])).optional(),
+  // Free-text "Topics / questions"; stored in the same list, in place of the fixed codes.
+  topicsNote:    z.string().trim().min(1).max(500).optional(),
 }).strict();
 
 export const respondMeetAndGreetSchema = z.object({
