@@ -98,6 +98,7 @@ export const createJobSchema = z.object({
   internalNote:           z.string().max(2000).optional(),
   // Provider staffing wizard
   branchId:               z.string().uuid().optional(),
+  providerCaseId:         z.string().uuid().optional(),
   requestType:            z.string().max(40).optional(),
   responsibleAdminUserId: z.string().uuid().optional(),
   workersRequired:        z.number().int().min(1).max(50).optional(),
@@ -283,6 +284,7 @@ export const updateDraftJobSchema = z.object({
   workerPreferences:      z.record(z.string(), z.unknown()).optional(),
   internalNote:           z.string().max(2000).optional(),
   branchId:               z.string().uuid().optional(),
+  providerCaseId:         z.string().uuid().optional(),
   requestType:            z.string().max(40).optional(),
   responsibleAdminUserId: z.string().uuid().optional(),
   workersRequired:        z.number().int().min(1).max(50).optional(),

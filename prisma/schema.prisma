@@ -1341,6 +1341,7 @@ model SupportRequest {
   // Provider staffing wizard (demo, 2026-10-14): which branch the request belongs to, its type, who is responsible,
   // how many workers, and how it is distributed (internal first / external, audience, matching).
   branchId               String?
+  providerCaseId         String? // Provider Participants demo: the private case this request was posted from
   requestType            String?
   responsibleAdminUserId String?
   workersRequired        Int     @default(1)
@@ -1476,6 +1477,7 @@ model SupportRequest {
   changeRequests         JobChangeRequest[]
   bookmarks              JobBookmark[]
 
+  @@index([providerCaseId])
   @@index([status])
   @@index([urgency])
   @@index([suburb])
@@ -2296,6 +2298,24 @@ model ProviderBranch {
 // Provider-wide toward Plan.maxAdministrators regardless of how many Branches
 // they're assigned to (enforced by uniqueness on [providerUserId, userId], not
 // on a per-Branch join row).
+// Provider Participants demo (Nov 2026): a private case an organisation keeps for someone it supports.
+// PENDING until authority is recorded, then ACTIVE. Only an ACTIVE case in an active branch can have staffing posted for it.
+model ProviderCase {
+  id                 String    @id @default(uuid())
+  providerUserId     String
+  name               String
+  service            String
+  suburb             String
+  branchId           String?
+  ownerName          String?
+  status             String    @default("PENDING") // PENDING | ACTIVE | WITHDRAWN | ARCHIVED
+  authorityRecordedAt DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@index([providerUserId, status])
+}
+
 model ProviderAdministrator {
   id             String           @id @default(uuid())
   providerUserId String

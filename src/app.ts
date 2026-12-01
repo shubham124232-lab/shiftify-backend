@@ -41,6 +41,7 @@ import publicShiftboardRoutes       from "./modules/public-shiftboard/public-shi
 import publicHomeRoutes            from "./modules/public-home/public-home.routes";
 import workerCheckRoutes           from "./modules/worker-checks/worker-checks.routes";
 import coordinatorCaseRoutes       from "./modules/coordinator-cases/coordinator-case.routes";
+import providerCaseRoutes          from "./modules/provider-cases/provider-case.routes";
 import { errorMiddleware } from "./middleware/error.middleware";
 import { requireAuth }    from "./middleware/auth.middleware";
 import { asyncHandler }   from "./utils/async-handler";
@@ -132,6 +133,7 @@ app.use("/direct-inquiries",         directInquiryRoutes);
 app.use("/public-profiles",          publicProfileRoutes);
 app.use("/worker-checks",            workerCheckRoutes);
 app.use("/coordinator-cases",        coordinatorCaseRoutes);
+app.use("/provider-cases",           providerCaseRoutes);
 
 // ── 404 ─────────────────────────────────────────────────────────────────────
 app.use((_req, res) => {

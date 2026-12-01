@@ -54,6 +54,7 @@ import type {
   UpdateDraftJobInput,
 } from "../../validators/job.schema";
 import { Prisma } from "@prisma/client";
+import { assertCanPostFor } from "../provider-cases/provider-case.service";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -337,6 +338,12 @@ export async function createJob(
     throw new ForbiddenError("Only participants, coordinators and providers can post requests");
   }
 
+  // A request posted from a Provider participant case needs current authority on that case and an active branch.
+  if (input.providerCaseId) {
+    if (activeRole !== "PROVIDER") throw new ForbiddenError("Only a Provider can post for a participant case");
+    await assertCanPostFor(posterId, input.providerCaseId);
+  }
+
   // A retry or double click of the same posting attempt returns the request that already exists.
   if (input.clientRequestId) {
     const existing = await prisma.supportRequest.findUnique({
@@ -501,6 +508,7 @@ export async function createJob(
     : undefined,
       internalNote:         input.internalNote ?? null,
       branchId:               input.branchId ?? null,
+      providerCaseId:         input.providerCaseId ?? null,
       requestType:            input.requestType ?? null,
       responsibleAdminUserId: input.responsibleAdminUserId ?? null,
       workersRequired:        input.workersRequired ?? 1,
