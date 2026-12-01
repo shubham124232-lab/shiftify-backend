@@ -91,6 +91,8 @@ export async function listCases(pmUserId: string) {
       approvedPermissions: approved ? cleanPerms(k?.approvedPermissions) : [],
       requestedPermissions: cleanPerms(k?.requestedPermissions),
       fundingRoute: approved ? k?.fundingRoute ?? null : null,
+      // Plan Manager demo case card shows the service sourcing needs once access is approved.
+      needs: approved ? ((k?.details as { serviceNeeds?: string } | null)?.serviceNeeds ?? null) : null,
       openReferrals: openBy.get(c.clientUserId) ?? 0,
       archived: !!k?.archivedAt,
       // Plan Manager demo "Managed": an authorised case the Plan Manager added, with no participant account of its own.
@@ -201,14 +203,21 @@ export async function connectParticipant(pmUserId: string, email: string, input:
 }
 
 export async function getCase(pmUserId: string, participantUserId: string) {
-  const c = await caseFor(pmUserId, participantUserId);
-  if (!c) throw new NotFoundError("Case not found");
+  const found = await caseFor(pmUserId, participantUserId);
+  // Connected participant with no permission request yet: show the "Participant permission" panel (Not requested).
+  const conn = found ? null : await prisma.planManagerConnection.findUnique({ where: { planManagerUserId_clientUserId: { planManagerUserId: pmUserId, clientUserId: participantUserId } } });
+  if (!found && (!conn || !["PENDING", "ACCEPTED"].includes(conn.status))) throw new NotFoundError("Case not found");
+  const c = found ?? ({
+    id: "", planManagerUserId: pmUserId, participantUserId, preferredName: null, area: null, fundingRoute: null, authorisingRole: null, authorisingPerson: null,
+    sourcingAuthority: false, requestedPermissions: [], approvedPermissions: [], permissionStatus: conn!.status === "PENDING" ? "PENDING" : "NOT_REQUESTED",
+    approvedAt: null, authorityReviewAt: null, notes: [], files: [], archivedAt: null, details: {},
+  } as unknown as CaseRow);
   const approved = c.permissionStatus === "APPROVED" && !authorityLapsed(c);
   const participant = await prisma.user.findUnique({ where: { id: participantUserId }, select: { id: true, name: true, defaultSuburb: true, accountType: true, parentUserId: true } });
   const referrals = approved ? await prisma.supportRequest.findMany({
     where: { postedByUserId: pmUserId, forParticipantUserId: participantUserId },
     orderBy: { createdAt: "desc" },
-    select: { id: true, title: true, status: true, urgency: true, scheduledStartAt: true, visibilityTarget: true, _count: { select: { applications: true } } },
+    select: { id: true, title: true, status: true, urgency: true, category: true, suburb: true, scheduledStartAt: true, visibilityTarget: true, _count: { select: { applications: true } } },
   }) : [];
   return {
     case: approved ? c : { ...c, notes: [], files: [], preferredName: null, fundingRoute: null, details: {} },
