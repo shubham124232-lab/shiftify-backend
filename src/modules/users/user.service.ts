@@ -18,12 +18,21 @@ const USER_INCLUDE = {
 };
 
 export async function getUserById(userId: string) {
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    include: USER_INCLUDE,
-  });
+  // The database is far from the app server, so each round trip is slow. A single findUnique with this include runs
+  // one query per relation, one after another; loading the relations in parallel returns the same object much faster.
+  const [user, addresses, roles, participantProfile, workerProfile, providerProfile, coordinatorProfile, planManagerProfile, documents] = await Promise.all([
+    prisma.user.findUnique({ where: { id: userId } }),
+    prisma.address.findMany({ where: { userId }, orderBy: USER_INCLUDE.addresses.orderBy }),
+    prisma.userRoleAssignment.findMany({ where: { userId }, orderBy: USER_INCLUDE.roles.orderBy }),
+    prisma.participantProfile.findUnique({ where: { userId } }),
+    prisma.workerProfile.findUnique({ where: { userId }, include: USER_INCLUDE.workerProfile.include }),
+    prisma.providerProfile.findUnique({ where: { userId } }),
+    prisma.coordinatorProfile.findUnique({ where: { userId } }),
+    prisma.planManagerProfile.findUnique({ where: { userId } }),
+    prisma.document.findMany({ where: { userId }, orderBy: USER_INCLUDE.documents.orderBy }),
+  ]);
   if (!user) throw new NotFoundError("User not found");
-  return user;
+  return { ...user, addresses, roles, participantProfile, workerProfile, providerProfile, coordinatorProfile, planManagerProfile, documents };
 }
 
 export function sanitizeUser<T extends { passwordHash: string | null }>(user: T): Omit<T, "passwordHash"> {
