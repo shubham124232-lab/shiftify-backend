@@ -60,6 +60,7 @@ router.get   ("/:id/applications/:appId/documents/:documentId/view", asyncHandle
 router.patch ("/:id/applications/:appId/select",      asyncHandler(ctrl.selectApplicant));
 router.post  ("/:id/featured-shift",                  asyncHandler(ctrl.purchaseFeaturedShift));
 router.patch ("/:id/applications/:appId/shortlist",   asyncHandler(ctrl.shortlistApplicant));
+router.patch ("/:id/applications/:appId/unshortlist", asyncHandler(ctrl.unshortlistApplicant));
 router.patch ("/:id/applications/:appId/confirm",     asyncHandler(ctrl.confirmProviderOffer));
 router.patch ("/:id/applications/:appId/decline",     asyncHandler(ctrl.declineApplicant));
 router.patch ("/:id/applications/:appId/note",        asyncHandler(ctrl.setApplicationNote));

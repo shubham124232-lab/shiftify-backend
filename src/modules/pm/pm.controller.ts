@@ -94,6 +94,49 @@ export async function postReferral(req: Request, res: Response): Promise<void> {
   success(res, { job }, 201);
 }
 
+// PUT /pm/referral/:jobId — Plan Manager demo Edit / Continue draft
+export async function updateReferral(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const {
+    participantUserId, title, description, category,
+    suburb, state, scheduledStartAt, scheduledEndAt,
+    urgency, fundingType, totalHours,
+  } = req.body as Record<string, unknown>;
+
+  if (!participantUserId || !title || !description || !category || !suburb || !state || !scheduledStartAt || !scheduledEndAt) {
+    throw new BadRequestError(
+      "participantUserId, title, description, category, suburb, state, scheduledStartAt, scheduledEndAt are required",
+    );
+  }
+
+  const job = await svc.updateReferral(req.user.id, role(req), req.params.jobId, {
+    participantUserId: String(participantUserId),
+    title:             String(title),
+    description:       String(description),
+    category:          String(category),
+    suburb:            String(suburb),
+    state:             String(state),
+    scheduledStartAt:  String(scheduledStartAt),
+    scheduledEndAt:    String(scheduledEndAt),
+    urgency:           urgency ? String(urgency) : undefined,
+    fundingType:       fundingType ? String(fundingType) : undefined,
+    totalHours:        totalHours !== undefined ? Number(totalHours) : undefined,
+    ...(() => {
+      const b = req.body as Record<string, unknown>;
+      const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+      const arr = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string").slice(0, 40) : undefined);
+      return {
+        postcode: str(b.postcode), responseDeadline: str(b.responseDeadline), isRecurring: b.isRecurring === true,
+        recurrenceEnd: str(b.recurrenceEnd), recurrenceDays: arr(b.recurrenceDays), discovery: b.discovery === true,
+        supportType: str(b.supportType), tasks: arr(b.tasks),
+        requirements: b.requirements && typeof b.requirements === "object" && !Array.isArray(b.requirements) ? (b.requirements as Record<string, unknown>) : undefined,
+        visibility: str(b.visibility), adminNote: str(b.adminNote), declarations: b.declarations === true, asDraft: b.asDraft === true,
+      };
+    })(),
+  });
+  success(res, { job }, 201);
+}
+
 // GET /pm/participants/:participantId/budget-statement
 export async function getParticipantBudgetStatement(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();

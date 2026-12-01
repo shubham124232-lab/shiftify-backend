@@ -238,6 +238,12 @@ export async function shortlistApplicant(req: Request, res: Response): Promise<v
   success(res, { application: app });
 }
 
+// PATCH /jobs/:id/applications/:appId/unshortlist
+export async function unshortlistApplicant(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, { application: await svc.unshortlistApplicant(req.params.id, req.params.appId, req.user.id) });
+}
+
 // PATCH /jobs/:id/applications/:appId/decline
 export async function declineApplicant(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();

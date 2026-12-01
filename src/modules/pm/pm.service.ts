@@ -8,7 +8,7 @@ import {
 } from "../../lib/errors";
 import { subscriptionGated } from "../subscriptions/subscription.service";
 import { requirePmPermission } from "./pm-workspace.service";
-import type { UserRole, JobCategory, JobUrgency, FundingType } from "@prisma/client";
+import type { UserRole, JobCategory, JobUrgency, FundingType, JobStatus } from "@prisma/client";
 import { Prisma } from "@prisma/client";
 import type {
   CreatePmConnectionInput,
@@ -172,6 +172,28 @@ export async function postReferral(
   activeRole: UserRole,
   input: PostReferralInput,
 ) {
+  const data = await referralData(planManagerUserId, activeRole, input);
+  return prisma.supportRequest.create({ data: { postedByUserId: planManagerUserId, ...data }, select: REFERRAL_SELECT });
+}
+
+const REFERRAL_SELECT = {
+  id: true, status: true, title: true, category: true, urgency: true, suburb: true, state: true, scheduledStartAt: true, scheduledEndAt: true, createdAt: true,
+} as const;
+
+/** Plan Manager demo "Edit" / "Continue draft": the referral wizard saves over its own draft, or over a live referral
+ *  that has no selected professional yet. A draft saved without asDraft is published (same checks as posting). */
+export async function updateReferral(planManagerUserId: string, activeRole: UserRole, jobId: string, input: PostReferralInput) {
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { postedByUserId: true, status: true, selectedApplicantUserId: true, forParticipantUserId: true } });
+  if (!job || job.postedByUserId !== planManagerUserId) throw new NotFoundError("Referral not found");
+  const live = job.status === "OPEN" && !job.selectedApplicantUserId;
+  if (job.status !== "DRAFT" && !live) throw new BadRequestError("Only a draft, or a live referral with no selected professional, can be edited.");
+  if (live && input.asDraft) throw new BadRequestError("A live referral can't go back to a draft. Save your changes instead.");
+  if (live && input.participantUserId !== job.forParticipantUserId) throw new BadRequestError("The participant of a live referral can't be changed.");
+  const data = await referralData(planManagerUserId, activeRole, input);
+  return prisma.supportRequest.update({ where: { id: jobId }, data, select: REFERRAL_SELECT });
+}
+
+async function referralData(planManagerUserId: string, activeRole: UserRole, input: PostReferralInput) {
   if (activeRole !== "PLAN_MANAGER") {
     throw new ForbiddenError("Only plan managers can post referrals");
   }
@@ -209,15 +231,13 @@ export async function postReferral(
   }
   const visibility = ["ALL", "PROVIDERS_ONLY", "WORKERS_ONLY", "VERIFIED"].includes(input.visibility ?? "") ? input.visibility! : "ALL";
 
-  return prisma.supportRequest.create({
-    data: {
-      postedByUserId:       planManagerUserId,
+  return {
       forParticipantUserId: input.participantUserId,
       title:                input.title,
       description:          input.description,
       category:             input.category as JobCategory,
       urgency:              bandFor(start),
-      status:               asDraft ? "DRAFT" : "OPEN",
+      status:               (asDraft ? "DRAFT" : "OPEN") as JobStatus,
       suburb:               input.suburb,
       state:                input.state,
       scheduledStartAt:     new Date(input.scheduledStartAt),
@@ -232,20 +252,7 @@ export async function postReferral(
       selectedTasks:        input.tasks?.length ? (input.tasks as Prisma.InputJsonValue) : undefined,
       workerPreferences:    ({ ...(input.requirements ?? {}), supportType: input.supportType ?? null, discovery: !!input.discovery } as Prisma.InputJsonValue),
       internalNote:         input.adminNote?.trim() || null,
-    },
-    select: {
-      id:               true,
-      status:           true,
-      title:            true,
-      category:         true,
-      urgency:          true,
-      suburb:           true,
-      state:            true,
-      scheduledStartAt: true,
-      scheduledEndAt:   true,
-      createdAt:        true,
-    },
-  });
+  };
 }
 // ─── Get budget statement for a linked participant ─────────────────────────────
 

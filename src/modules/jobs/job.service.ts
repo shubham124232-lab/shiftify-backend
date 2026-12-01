@@ -2440,6 +2440,18 @@ export async function shortlistApplicant(jobId: string, appId: string, posterId:
   return shortlisted;
 }
 
+/** Plan Manager demo "Remove shortlist": a shortlisted response goes back to new. No notification is sent. */
+export async function unshortlistApplicant(jobId: string, appId: string, posterId: string) {
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
+  requireJob(job, jobId);
+  if (job!.postedByUserId !== posterId) throw new ForbiddenError("Only the poster can change the shortlist");
+  await assertCoordinatorJobPermission(job!, posterId, "canShortlist");
+  const app = await prisma.jobApplication.findUnique({ where: { id: appId } });
+  if (!app || app.jobId !== jobId) throw new NotFoundError("Application not found");
+  if (app.status !== "SHORTLISTED") throw new BadRequestError("This response isn't shortlisted.");
+  return prisma.jobApplication.update({ where: { id: appId }, data: { status: "INTERESTED" } });
+}
+
 // ─── Decline applicant ────────────────────────────────────────────────────────
 
 export async function declineApplicant(jobId: string, appId: string, posterId: string, reason?: string) {

@@ -15,7 +15,15 @@ import { visibleWorkerIds } from "../worker-checks/worker-checks.service";
 import { hasActiveAddOn } from "../subscriptions/subscription.service";
 import { missingRequiredDocs } from "../../middleware/marketplace.middleware";
 import { assertCoordinatorPermission } from "../coordinator-connections/coordinator-connection.service";
+import { resolveJobCentroid } from "../../lib/au-postcode-centroids";
+import { haversineKm } from "../../lib/geo";
 import type { UserRole } from "@prisma/client";
+
+/** A suburb or postcode centre, never the state-capital fallback (that would make distances meaningless). */
+function suburbCentre(suburb?: string | null, state?: string | null, postcode?: string | null) {
+  const c = resolveJobCentroid(suburb, state, postcode);
+  return c && c !== resolveJobCentroid(undefined, state) ? c : null;
+}
 import type { ProfessionalSearchFiltersInput, InviteFromSearchInput } from "../../validators/professional-search.schema";
 
 // Coordinator needs the Growth add-on to search directly — same gate
@@ -283,6 +291,18 @@ async function searchWorkers(
     };
   }));
 
+  // Plan Manager demo radius: distance from the origin suburb centre to each worker's suburb centre.
+  const origin = filters.originSuburb || filters.originPostcode ? suburbCentre(filters.originSuburb, filters.originState, filters.originPostcode) : null;
+  if (origin) {
+    // Uses only the location the worker chose to show, so a hidden suburb is never revealed by its distance.
+    const withDistance = results.map((r) => {
+      const shown = r as { suburb?: string | null; state?: string | null };
+      const c = suburbCentre(shown.suburb, shown.state, null);
+      return { ...r, distanceKm: c ? Math.round(haversineKm(origin.lat, origin.lng, c.lat, c.lng) * 10) / 10 : null, suburbCentre: c };
+    });
+    const kept = filters.radiusKm ? withDistance.filter((r) => r.distanceKm == null || r.distanceKm <= filters.radiusKm!) : withDistance;
+    return [kept, kept.length];
+  }
   return [results, results.length];
 }
 
