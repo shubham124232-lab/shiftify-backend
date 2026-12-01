@@ -26,7 +26,8 @@ export const FREE_ROLES: UserRole[] = ["PARTICIPANT"];
 // user keeps access to the end of the paid period.
 const activeNow = () => ({
   status: "ACTIVE" as const,
-  OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+  // The $0 free account has no paid period, so it never lapses.
+  OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }, { plan: { key: { endsWith: "_FREE" } } }],
 });
 
 const isAnnualKey = (key: string) => key.endsWith("_ANNUAL");
@@ -112,7 +113,8 @@ export async function getMyActiveSubscriptions(userId: string) {
 // period; access continues until then. Cancels the base plan and any add-ons.
 export async function cancelMySubscription(userId: string, role: UserRole) {
   const subs = await (prisma as any).userSubscription.findMany({
-    where: { userId, ...activeNow(), cancelledAt: null, plan: { role } },
+    // Cancelling ends paid plans and add-ons only; the free account underneath stays.
+    where: { userId, ...activeNow(), cancelledAt: null, plan: { role, NOT: { key: { endsWith: "_FREE" } } } },
     include: { plan: { select: { key: true } } },
   });
   if (subs.length === 0) throw new NotFoundError("No active subscription to cancel");

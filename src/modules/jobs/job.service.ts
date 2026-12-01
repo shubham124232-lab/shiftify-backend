@@ -1177,7 +1177,7 @@ const WORKER_BOARD_VISIBILITY: Partial<Record<UserRole, string[]>> = {
 
 async function resolveJobViewerRelation(
   job: {
-    status: JobStatus; visibilityTarget: string | null;
+    id: string; status: JobStatus; visibilityTarget: string | null;
     postedByUserId: string; forParticipantUserId: string | null;
     selectedApplicantUserId: string | null; assignedWorkerUserId: string | null;
     applications: { applicantUserId: string }[];
@@ -1223,6 +1223,12 @@ async function resolveJobViewerRelation(
       });
       if (conn) return "MANAGER";
     }
+  }
+
+  // Someone holding a live invitation may read the open request they were invited to, including an invite-only one.
+  if (job.status === "OPEN") {
+    const invited = await prisma.jobInvite.count({ where: { jobId: job.id, invitedUserId: userId, status: { in: ["PENDING", "ACCEPTED"] } } });
+    if (invited > 0) return "BROWSE";
   }
 
   // Everyone else may only see what the open board shows them (same visibility
@@ -2924,6 +2930,30 @@ export async function startJob(jobId: string, userId: string) {
   return updated;
 }
 
+// Worker demo "Confirm attendance": a note to the poster before check-in. Stored with who confirmed it, so it never
+// carries over if the request is later given to someone else.
+export async function confirmAttendance(jobId: string, userId: string) {
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
+  requireJob(job, jobId);
+  if (job!.selectedApplicantUserId !== userId && job!.assignedWorkerUserId !== userId) {
+    throw new ForbiddenError("Only the selected worker/provider can confirm attendance");
+  }
+  if (job!.status !== "ASSIGNED" || !job!.workerConfirmedAt) {
+    throw new BadRequestError("Attendance can be confirmed once the booking is accepted and before check-in.");
+  }
+  const rec = (job!.completionRecord ?? {}) as Record<string, unknown>;
+  const updated = await prisma.supportRequest.update({
+    where: { id: jobId },
+    data:  { completionRecord: { ...rec, attendance: { by: userId, at: new Date().toISOString() } } as Prisma.InputJsonValue },
+    select: JOB_WRITE_SELECT,
+  });
+  void notify.sendPushNotification(
+    job!.postedByUserId, "Attendance confirmed",
+    `Attendance was confirmed for "${job!.title}"`, { jobId }, "JOB_STARTED",
+  );
+  return updated;
+}
+
 export async function completeJob(jobId: string, userId: string, record: CompleteJobInput = {}) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
@@ -2937,7 +2967,7 @@ export async function completeJob(jobId: string, userId: string, record: Complet
     where: { id: jobId },
     data:  {
       status: "COMPLETED", completedAt: new Date(),
-      completionRecord: { ...record, submittedAt: new Date().toISOString() } as Prisma.InputJsonValue,
+      completionRecord: { ...((job!.completionRecord ?? {}) as Record<string, unknown>), ...record, submittedAt: new Date().toISOString() } as Prisma.InputJsonValue,
     },
     select: JOB_WRITE_SELECT,
   });

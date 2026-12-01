@@ -156,6 +156,12 @@ export async function confirmAssignment(req: Request, res: Response): Promise<vo
 }
 
 // PATCH /jobs/:id/start
+export async function confirmAttendance(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const job = await svc.confirmAttendance(req.params.id, req.user.id);
+  success(res, { job });
+}
+
 export async function startJob(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   const job = await svc.startJob(req.params.id, req.user.id);

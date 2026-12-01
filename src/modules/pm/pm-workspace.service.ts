@@ -602,8 +602,10 @@ export async function listHandoffs(pmUserId: string) {
 export async function myHandoffActions(userId: string, jobId: string) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { id: true, forParticipantUserId: true, scheduledStartAt: true, postedBy: { select: { roles: { select: { role: true } } } } } });
   if (!job || !job.postedBy.roles.some((r) => r.role === "PLAN_MANAGER")) return [];
+  // The participant sees every response on their referral; anyone else sees only their own.
+  // (Prisma drops an empty `{}` inside OR, so the filter has to be switched, not widened.)
   const apps = await prisma.jobApplication.findMany({
-    where: { jobId, OR: [{ applicantUserId: userId }, ...(job.forParticipantUserId === userId ? [{}] : [])] },
+    where: job.forParticipantUserId === userId ? { jobId } : { jobId, applicantUserId: userId },
     select: { id: true, applicantUserId: true, applicationData: true, applicant: { select: { name: true, providerProfile: { select: { businessName: true } } } } },
   });
   return apps.map((a) => {

@@ -34,6 +34,8 @@ export function offerData(app: { applicationData?: unknown }): Record<string, un
 export function offerStage(app: AppLike): OfferStage | null {
   if (app.status !== "SELECTED") return null;
   const d = offerData(app);
+  // A Plan Manager handoff also ends on SELECTED while the referral stays OPEN. It is a connection, not an offer.
+  if (d.handoff) return null;
   if (d.offerConfirmedAt) return "CONFIRMED";
   if (d.offerAcceptedAt) return "ACCEPTED";
   return "PENDING";
