@@ -10,8 +10,12 @@ export const TICKET_CATEGORIES = [
   "Billing", "Verification", "Staffing", "Housing",
   // Support Coordinator Help & Tickets and older tickets
   "Billing and plan", "Organisation and access", "Staffing requests", "Listings and enquiries", "Documents and compliance", "Participants and authority", "Support requests", "Something else",
+  // Plan Manager Help & Tickets (Plan Manager demo)
+  "Account", "Subscription / billing", "Privacy / permissions", "Request / response",
 ] as const;
-export const TICKET_IMPACTS = ["General question", "Feature not working", "Cannot continue my task", "Minor problem", "Blocking my work", "Urgent"] as const;
+export const TICKET_IMPACTS = ["General question", "Feature not working", "Cannot continue my task", "Minor problem", "Blocking my work", "Urgent",
+  // Plan Manager demo
+  "Question / low impact", "Feature blocked", "Multiple users affected"] as const;
 export const TICKET_STATUSES = ["OPEN", "AWAITING_SUPPORT", "RESOLVED", "CLOSED"] as const;
 
 interface CreateTicketInput { subject: string; category: string; impact: string; relatedRef?: string | null; description: string }

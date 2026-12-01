@@ -1106,6 +1106,9 @@ model PlanManagerProfile {
 
   // Directory visibility
   acceptingClients Boolean @default(true)
+  // Plan Manager demo "Organisation Profile": public languages and introduction.
+  languages          String?
+  publicIntroduction String?
 
   // Step 16 — Terms, Privacy & Platform Rules
   termsAccepted                       Boolean @default(false)

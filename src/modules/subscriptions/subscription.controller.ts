@@ -77,6 +77,14 @@ export async function cancelSubscription(req: Request, res: Response): Promise<v
   success(res, { subscriptions });
 }
 
+// POST /subscriptions/resume — Plan Manager demo "Resume renewal"
+export async function resumeSubscription(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const role = req.activeRole;
+  if (!role) throw new UnauthorizedError("No active role");
+  success(res, { subscriptions: await svc.resumeMySubscription(req.user.id, role as UserRole) });
+}
+
 // POST /subscriptions/add-on/:id/cancel — remove one add-on at the end of its paid period
 export async function cancelAddOn(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();

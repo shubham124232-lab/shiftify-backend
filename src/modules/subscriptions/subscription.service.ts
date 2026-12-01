@@ -129,6 +129,17 @@ export async function cancelMySubscription(userId: string, role: UserRole) {
   return getMyActiveSubscriptions(userId);
 }
 
+// Plan Manager demo "Resume renewal": undo a cancelled base plan while its paid period is still running.
+export async function resumeMySubscription(userId: string, role: UserRole) {
+  const subs = await prisma.userSubscription.findMany({
+    where: { userId, ...activeNow(), cancelledAt: { not: null }, plan: { role, isAddOn: false } },
+    select: { id: true },
+  });
+  if (subs.length === 0) throw new NotFoundError("No cancelled renewal to resume");
+  await prisma.userSubscription.updateMany({ where: { id: { in: subs.map((s) => s.id) } }, data: { cancelledAt: null, expiresAt: null } });
+  return getMyActiveSubscriptions(userId);
+}
+
 // Cancel ONE add-on at the end of its paid period; the base plan and other add-ons are untouched.
 export async function cancelMyAddOn(userId: string, role: UserRole, subscriptionId: string) {
   const sub = await (prisma as any).userSubscription.findFirst({

@@ -13,8 +13,10 @@ export const inviteTeamMemberSchema = z.object({
 export type InviteTeamMemberInput = z.infer<typeof inviteTeamMemberSchema>;
 
 export const updateTeamMemberSchema = z.object({
+  // Plan Manager demo "Manage staff access" edits the name and sets Invited, Active or Deactivated.
+  name:            z.string().trim().max(120).optional(),
   memberRole:      z.enum(TEAM_MEMBER_ROLES).optional(),
   assignedCaseIds: assignedCaseIds.optional(),
-  status:          z.enum(["INVITED", "DEACTIVATED"]).optional(),
+  status:          z.enum(["INVITED", "ACTIVE", "DEACTIVATED"]).optional(),
 }).strict();
 export type UpdateTeamMemberInput = z.infer<typeof updateTeamMemberSchema>;
