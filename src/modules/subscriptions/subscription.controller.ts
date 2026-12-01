@@ -28,8 +28,15 @@ export async function quoteCheckout(req: Request, res: Response): Promise<void> 
   if (code !== undefined && (typeof code !== "string" || code.length > 40)) throw new BadRequestError("Enter a valid code.");
   const plan = await prisma.plan.findFirst({ where: { id: planId, role: role as UserRole, active: true } });
   if (!plan) throw new NotFoundError("Plan not found for your role");
-  const quote = await resolveOffer(req.user.id, role as UserRole, plan, code);
-  success(res, { quote });
+  const userId = req.user.id;
+  const savedCode = (await prisma.user.findUnique({ where: { id: userId }, select: { savedOfferCode: true } }))?.savedOfferCode ?? null;
+  // A typed code must be valid or the request fails; a saved one that no longer applies is simply left off.
+  const quote = code
+    ? await resolveOffer(userId, role as UserRole, plan, code)
+    : await resolveOffer(userId, role as UserRole, plan, savedCode).catch(() => resolveOffer(userId, role as UserRole, plan));
+  const save = !!code && (req.body as { save?: unknown }).save === true;
+  if (save) await prisma.user.update({ where: { id: userId }, data: { savedOfferCode: quote.offer?.code ?? null } });
+  success(res, { quote, savedCode: save ? quote.offer?.code ?? null : savedCode });
 }
 
 // GET /subscriptions/plans?role=SUPPORT_WORKER

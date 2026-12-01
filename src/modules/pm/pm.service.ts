@@ -15,6 +15,7 @@ import type {
   CreatePmConnectionInput,
   RespondPmConnectionInput,
 } from "../../validators/pm.schema";
+import { SCHEDULE_TBC_START, SCHEDULE_TBC_END } from "../../lib/schedule";
 
 // ─── Request a PM connection ──────────────────────────────────────────────────
 
@@ -160,6 +161,8 @@ export interface PostReferralInput {
   adminNote?:         string;
   declarations?:      boolean;
   asDraft?:           boolean;
+  scheduleTbc?:       boolean;
+  sharePhone?:        boolean;
 }
 
 // Scheduled urgency bands from the start time (never changed by any paid feature).
@@ -201,6 +204,19 @@ async function inviteNetwork(planManagerUserId: string, activeRole: UserRole, jo
   }
 }
 
+/** Invites the current preferred network into the Plan Manager's live "Preferred network only" referrals (or just one of
+ *  them): used when someone joins the network and when a paused referral is resumed. */
+export async function syncNetworkInvites(planManagerUserId: string, jobId?: string) {
+  const jobs = await prisma.supportRequest.findMany({
+    where: { postedByUserId: planManagerUserId, status: "OPEN", selectedApplicantUserId: null, ...(jobId ? { id: jobId } : {}) },
+    select: { id: true, visibilityTarget: true, workerPreferences: true },
+  });
+  for (const job of jobs) {
+    if ((job.workerPreferences as { reach?: string } | null)?.reach !== "PREFERRED_NETWORK" || job.visibilityTarget?.startsWith("PAUSED:")) continue;
+    await inviteNetwork(planManagerUserId, "PLAN_MANAGER", job.id);
+  }
+}
+
 const REFERRAL_SELECT = {
   id: true, status: true, title: true, category: true, urgency: true, suburb: true, state: true, scheduledStartAt: true, scheduledEndAt: true, createdAt: true,
 } as const;
@@ -239,8 +255,10 @@ async function referralData(planManagerUserId: string, activeRole: UserRole, inp
     throw new BadRequestError("Participant is not linked to this plan manager");
   }
   const asDraft = !!input.asDraft;
-  const start = new Date(input.scheduledStartAt);
-  const end = new Date(input.scheduledEndAt);
+  // "Schedule to be agreed": no start or end yet, so the response deadline is the only date that has to hold.
+  const tbc = !!input.scheduleTbc;
+  const start = tbc ? SCHEDULE_TBC_START : new Date(input.scheduledStartAt);
+  const end = tbc ? SCHEDULE_TBC_END : new Date(input.scheduledEndAt);
   if (isNaN(start.getTime()) || isNaN(end.getTime()) || end <= start) throw new BadRequestError("Choose a valid start and a later end.");
   const deadline = input.responseDeadline ? new Date(input.responseDeadline) : null;
   if (!asDraft) {
@@ -251,7 +269,9 @@ async function referralData(planManagerUserId: string, activeRole: UserRole, inp
     await requirePmPermission(planManagerUserId, input.participantUserId, "SOURCE");
     if (start <= new Date()) throw new BadRequestError("The start time must be in the future.");
     if (!deadline || isNaN(deadline.getTime()) || deadline <= new Date() || deadline >= start) throw new BadRequestError("Set a future response deadline before the start time.");
-    if (input.isRecurring && input.recurrenceEnd && new Date(input.recurrenceEnd) <= start) throw new BadRequestError("The recurrence end date must be after the first start.");
+    if (input.isRecurring && input.recurrenceEnd && new Date(input.recurrenceEnd) <= (tbc ? deadline : start)) {
+      throw new BadRequestError(tbc ? "The recurrence end date must be after the response deadline." : "The recurrence end date must be after the first start.");
+    }
     if (input.isRecurring && !input.recurrenceEnd) throw new BadRequestError("Add an end date for the recurring referral.");
     const req = input.requirements ?? {};
     if (req.ageGroup === "CHILD" && !req.childScreening) throw new BadRequestError("Working with children screening is required for a child participant.");
@@ -269,12 +289,12 @@ async function referralData(planManagerUserId: string, activeRole: UserRole, inp
       title:                input.title,
       description:          input.description,
       category:             input.category as JobCategory,
-      urgency:              bandFor(start),
+      urgency:              bandFor(start), // an undecided schedule is never an immediate-start band
       status:               (asDraft ? "DRAFT" : "OPEN") as JobStatus,
       suburb:               input.suburb,
       state:                input.state,
-      scheduledStartAt:     new Date(input.scheduledStartAt),
-      scheduledEndAt:       new Date(input.scheduledEndAt),
+      scheduledStartAt:     start,
+      scheduledEndAt:       end,
       totalHours:           input.totalHours ?? null,
       fundingType:          input.fundingType ? (input.fundingType as FundingType) : null,
       visibilityTarget:     visibility,
@@ -285,6 +305,7 @@ async function referralData(planManagerUserId: string, activeRole: UserRole, inp
       selectedTasks:        input.tasks?.length ? (input.tasks as Prisma.InputJsonValue) : Prisma.DbNull,
       workerPreferences:    ({ ...(input.requirements ?? {}), supportType: input.supportType ?? null, discovery: !!input.discovery, reach } as Prisma.InputJsonValue),
       internalNote:         input.adminNote?.trim() || null,
+      contactPreferences:   ({ sharePhone: !!input.sharePhone } as Prisma.InputJsonValue),
   };
 }
 // ─── Get budget statement for a linked participant ─────────────────────────────

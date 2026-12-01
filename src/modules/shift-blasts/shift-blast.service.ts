@@ -12,6 +12,7 @@ import { assertCoordinatorPermission } from "../coordinator-connections/coordina
 import { listDoNotInviteIds } from "../saved-professionals/saved-professional.service";
 import { visibleWorkerIds } from "../worker-checks/worker-checks.service";
 import type { ShiftBlastFilters, SendShiftBlastInput } from "../../validators/shift-blast.schema";
+import { isScheduleTbc, SCHEDULE_TBC_LABEL } from "../../lib/schedule";
 
 async function openRequest(senderId: string, role: UserRole, jobId: string) {
   const plan = await getActiveBasePlanKey(senderId, role);
@@ -100,7 +101,8 @@ async function candidates(senderId: string, role: UserRole, job: SupportRequest,
 }
 
 function messageText(job: SupportRequest) {
-  const starts = job.scheduledStartAt.toLocaleString("en-AU", { timeZone: "Australia/Sydney", dateStyle: "medium", timeStyle: "short" });
+  const starts = isScheduleTbc(job.scheduledStartAt) ? SCHEDULE_TBC_LABEL
+    : job.scheduledStartAt.toLocaleString("en-AU", { timeZone: "Australia/Sydney", dateStyle: "medium", timeStyle: "short" });
   const link = `${env.CORS_ORIGIN.split(",")[0].trim().replace(/\/$/, "")}/jobs/${job.id}`;
   return `Shiftify support request: ${job.title}, ${job.suburb}. Starts ${starts}. Review eligibility and respond: ${link}`;
 }

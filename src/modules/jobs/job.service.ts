@@ -1322,8 +1322,15 @@ export async function getJob(jobId: string, userId: string, activeRole: UserRole
     : null;
   const staffing = relation === "POSTER" || relation === "ADMIN" ? (await staffingSummaries([job!])).get(job!.id) ?? null : null;
   const ownOffer = detail.applications.find((a) => a.applicantUserId === userId);
+  // Demo "Call": the poster's number, only when the poster allowed it and has shortlisted or selected this person.
+  const sharesPhone = (job!.contactPreferences as Record<string, unknown> | null)?.sharePhone === true;
+  const connectedToPoster = isDeliveryParty || ownOffer?.status === "SHORTLISTED" || ownOffer?.status === "SELECTED";
+  const posterPhone = sharesPhone && connectedToPoster && userId !== job!.postedByUserId && job!.status !== "CANCELLED"
+    ? (await prisma.user.findUnique({ where: { id: job!.postedByUserId }, select: { phone: true } }))?.phone ?? null
+    : null;
   return {
     ...detail,
+    posterPhone,
     staffing,
     // Worker side of the Provider offer flow: PENDING (accept now) or CONFIRMED. ACCEPTED only exists on legacy offers.
     myOfferStage: ownOffer && isProviderStaffing(job!) ? (job!.status === "OPEN" ? offerStage(ownOffer) : offerStage(ownOffer) === "CONFIRMED" ? "CONFIRMED" : null) : null,
@@ -1903,7 +1910,7 @@ export async function updateDraftJob(
 
   const {
     scheduledStartAt, scheduledEndAt, recurrencePattern, applicationDeadlineAt,
-    selectedTasks, workerPreferences, safetyFlags, distribution, responsePreferences, urgency, ...rest
+    selectedTasks, workerPreferences, safetyFlags, distribution, responsePreferences, urgency, contactPreferences, ...rest
   } = input;
   const json = (v: unknown) => v as Prisma.InputJsonValue;
   // A Book again copy stays blocked until its dates are edited; editing them clears that review item.
@@ -1926,6 +1933,7 @@ export async function updateDraftJob(
       ...(applicationDeadlineAt ? { applicationDeadlineAt: new Date(applicationDeadlineAt) } : {}),
       ...(recurrencePattern ? { recurrencePattern: json(recurrencePattern) } : {}),
       ...(selectedTasks ? { selectedTasks: json(selectedTasks) } : {}),
+      ...(contactPreferences ? { contactPreferences: json(contactPreferences) } : {}),
       ...(workerPreferences ? { workerPreferences: json(workerPreferences) } : {}),
       ...(safetyFlags ? { safetyFlags: json(safetyFlags) } : {}),
       ...(distribution ? { distribution: json(distribution) } : {}),

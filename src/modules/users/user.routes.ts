@@ -14,6 +14,7 @@ router.patch("/me", requireAuth, asyncHandler(ctrl.patchMe));
 // "blocks" is never swallowed as a managed-child id.
 router.post  ("/blocks",                requireAuth, asyncHandler(blockCtrl.blockUser));
 router.get   ("/blocks",                requireAuth, asyncHandler(blockCtrl.listBlocks));
+router.get   ("/blocks/contacts",       requireAuth, asyncHandler(blockCtrl.listBlockContacts));
 router.delete("/blocks/:blockedUserId", requireAuth, asyncHandler(blockCtrl.unblockUser));
 
 // Parent fetches full profile of a managed child

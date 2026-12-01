@@ -315,6 +315,8 @@ model User {
 
   // Provider handoff Refer & Earn (additive): the code this person shares. Created the first time it is needed.
   referralCode String? @unique
+  // Membership "Save code" (additive): the introductory code to apply at the first monthly checkout.
+  savedOfferCode String?
 
   // Guest window for self-registered participants — now keyed off email verification (OTP),
   // not magic links.
@@ -2750,6 +2752,20 @@ model PmReferralRecord {
 
 // "Documents & templates": message templates, checklists, notes and organisation document records
 // (file name and type only).
+// File behind a Plan Manager file record. recordKey is "item:<id>" or "case:<caseId>:<fileId>".
+model PmStoredFile {
+  id                String   @id @default(uuid())
+  planManagerUserId String
+  recordKey         String
+  filePath          String
+  fileName          String
+  mimeType          String
+  sizeBytes         Int
+  createdAt         DateTime @default(now())
+
+  @@unique([planManagerUserId, recordKey])
+}
+
 model PmWorkspaceItem {
   id                String   @id @default(uuid())
   planManagerUserId String

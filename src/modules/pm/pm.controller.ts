@@ -60,7 +60,8 @@ export async function postReferral(req: Request, res: Response): Promise<void> {
     urgency, fundingType, totalHours,
   } = req.body as Record<string, unknown>;
 
-  if (!participantUserId || !title || !description || !category || !suburb || !state || !scheduledStartAt || !scheduledEndAt) {
+  const scheduleTbc = (req.body as Record<string, unknown>).scheduleTbc === true;
+  if (!participantUserId || !title || !description || !category || !suburb || !state || (!scheduleTbc && (!scheduledStartAt || !scheduledEndAt))) {
     throw new BadRequestError(
       "participantUserId, title, description, category, suburb, state, scheduledStartAt, scheduledEndAt are required",
     );
@@ -75,6 +76,8 @@ export async function postReferral(req: Request, res: Response): Promise<void> {
     state:             String(state),
     scheduledStartAt:  String(scheduledStartAt),
     scheduledEndAt:    String(scheduledEndAt),
+    scheduleTbc,
+    sharePhone:        (req.body as Record<string, unknown>).sharePhone === true,
     urgency:           urgency ? String(urgency) : undefined,
     fundingType:       fundingType ? String(fundingType) : undefined,
     totalHours:        totalHours !== undefined ? Number(totalHours) : undefined,
@@ -103,7 +106,8 @@ export async function updateReferral(req: Request, res: Response): Promise<void>
     urgency, fundingType, totalHours,
   } = req.body as Record<string, unknown>;
 
-  if (!participantUserId || !title || !description || !category || !suburb || !state || !scheduledStartAt || !scheduledEndAt) {
+  const scheduleTbc = (req.body as Record<string, unknown>).scheduleTbc === true;
+  if (!participantUserId || !title || !description || !category || !suburb || !state || (!scheduleTbc && (!scheduledStartAt || !scheduledEndAt))) {
     throw new BadRequestError(
       "participantUserId, title, description, category, suburb, state, scheduledStartAt, scheduledEndAt are required",
     );
@@ -118,6 +122,8 @@ export async function updateReferral(req: Request, res: Response): Promise<void>
     state:             String(state),
     scheduledStartAt:  String(scheduledStartAt),
     scheduledEndAt:    String(scheduledEndAt),
+    scheduleTbc,
+    sharePhone:        (req.body as Record<string, unknown>).sharePhone === true,
     urgency:           urgency ? String(urgency) : undefined,
     fundingType:       fundingType ? String(fundingType) : undefined,
     totalHours:        totalHours !== undefined ? Number(totalHours) : undefined,

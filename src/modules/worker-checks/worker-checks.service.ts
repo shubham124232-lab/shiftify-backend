@@ -298,7 +298,7 @@ export async function reviewCheck(
 // ── Engagers ─────────────────────────────────────────────────────────────────
 
 // Workers this engager actually deals with: applicants to their requests, people they invited, saved or assigned.
-async function engagedWorkerIds(engagerUserId: string): Promise<string[]> {
+async function connectedUserIds(engagerUserId: string): Promise<string[]> {
   const [apps, invites, saved, assigned, team] = await Promise.all([
     prisma.jobApplication.findMany({ where: { job: { postedByUserId: engagerUserId } }, select: { applicantUserId: true }, take: 500 }),
     prisma.jobInvite.findMany({ where: { invitedByUserId: engagerUserId }, select: { invitedUserId: true }, take: 500 }),
@@ -311,13 +311,13 @@ async function engagedWorkerIds(engagerUserId: string): Promise<string[]> {
     ...saved.map((s) => s.professionalUserId), ...assigned.map((a) => a.assignedWorkerUserId as string),
     ...team.map((t) => t.id),
   ]);
-  const workers = await prisma.user.findMany({ where: { id: { in: [...ids] }, roles: { some: { role: "SUPPORT_WORKER" } } }, select: { id: true } });
-  return workers.map((w) => w.id);
+  return [...ids];
 }
 
 async function assertCanView(engagerUserId: string, workerUserId: string) {
   if (engagerUserId === workerUserId) return;
-  const ids = await engagedWorkerIds(engagerUserId);
+  // loadWorker refuses anyone who is not a Support Worker, so connection is the only check needed here.
+  const ids = await connectedUserIds(engagerUserId);
   if (!ids.includes(workerUserId)) throw new ForbiddenError("You can view checks only for workers connected to your requests, invitations or saved list.");
 }
 
@@ -325,13 +325,15 @@ const SUBMITTED_DOC_SELECT = { id: true, docType: true, title: true, uploadedAt:
 
 /** Connected workers with their check summary and how many documents they have uploaded. */
 export async function listWorkerDocuments(engagerUserId: string) {
-  const ids = (await engagedWorkerIds(engagerUserId)).slice(0, 100);
+  // loadWorkers keeps Support Workers only, which saves a separate round trip for that filter.
+  const ids = await connectedUserIds(engagerUserId);
   const [workers, counts] = await Promise.all([
     loadWorkers(ids),
     prisma.document.groupBy({ by: ["userId"], where: { userId: { in: ids }, supersededAt: null }, _count: { _all: true } }),
   ]);
   return [...workers.values()]
     .sort((a, b) => a.name.localeCompare(b.name))
+    .slice(0, 100)
     .map((w) => {
       const { ready, summary, missing } = evaluate(w);
       return {

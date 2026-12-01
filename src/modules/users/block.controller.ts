@@ -20,6 +20,12 @@ export async function unblockUser(req: Request, res: Response): Promise<void> {
   success(res, result);
 }
 
+// GET /users/blocks/contacts
+export async function listBlockContacts(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, { contacts: await svc.listBlockContacts(req.user.id) });
+}
+
 // GET /users/blocks
 export async function listBlocks(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();

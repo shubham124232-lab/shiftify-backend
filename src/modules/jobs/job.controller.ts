@@ -31,6 +31,7 @@ import {
   archiveThreadSchema,
 } from "../../validators/job.schema";
 import type { UserRole } from "@prisma/client";
+import { syncNetworkInvites } from "../pm/pm.service";
 
 function role(req: Request): UserRole {
   if (!req.activeRole) throw new UnauthorizedError("No active role");
@@ -439,7 +440,9 @@ export async function pauseJob(req: Request, res: Response): Promise<void> {
 // PATCH /jobs/:id/resume
 export async function resumeJob(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  success(res, { job: await svc.resumeJob(req.params.id, req.user.id) });
+  const job = await svc.resumeJob(req.params.id, req.user.id);
+  if (req.activeRole === "PLAN_MANAGER") await syncNetworkInvites(req.user.id, job.id).catch((e) => console.error("Preferred network sync failed", job.id, e));
+  success(res, { job });
 }
 
 // PATCH /jobs/:id/extend

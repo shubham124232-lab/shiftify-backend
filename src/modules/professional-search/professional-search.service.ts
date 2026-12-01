@@ -40,6 +40,8 @@ const GROWTH_ADD_ON_KEY = "COORDINATOR_GROWTH";
 // DB-level array filtering at scale later, that's a follow-up, not this pass.
 const CANDIDATE_CAP = 300;
 
+const jsonStringArray = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
 function includesCI(arr: unknown, needle: string): boolean {
   if (!Array.isArray(arr)) return false;
   const n = needle.trim().toLowerCase();
@@ -358,6 +360,28 @@ async function searchProviders(
       fitSummary: participant ? computeProviderFitSummary(participant, p) : undefined,
     };
   }));
+
+  // Plan Manager demo radius for organisations: the nearest of the published service areas (suburb or postcode).
+  const origin = filters.originSuburb || filters.originPostcode ? suburbCentre(filters.originSuburb, filters.originState, filters.originPostcode) : null;
+  if (origin) {
+    const withDistance = results.map((r) => {
+      const states = jsonStringArray(r.stateCoverage);
+      let nearest: { distanceKm: number; centre: ReturnType<typeof suburbCentre> } | null = null;
+      for (const area of jsonStringArray(r.serviceAreas)) {
+        const postcode = /\b\d{4}\b/.exec(area)?.[0] ?? null;
+        const suburb = area.replace(/\b\d{4}\b/, "").split(",")[0].trim();
+        for (const state of states.length ? states : [filters.originState]) {
+          const c = suburbCentre(suburb, state, postcode);
+          if (!c) continue;
+          const distanceKm = Math.round(haversineKm(origin.lat, origin.lng, c.lat, c.lng) * 10) / 10;
+          if (!nearest || distanceKm < nearest.distanceKm) nearest = { distanceKm, centre: c };
+        }
+      }
+      return { ...r, distanceKm: nearest?.distanceKm ?? null, suburbCentre: nearest?.centre ?? null };
+    });
+    const kept = filters.radiusKm ? withDistance.filter((r) => r.distanceKm == null || r.distanceKm <= filters.radiusKm!) : withDistance;
+    return [kept, kept.length];
+  }
 
   return [results, results.length];
 }

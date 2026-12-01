@@ -19,6 +19,7 @@ import {
 } from "../../validators/pm-workspace.schema";
 import { parse } from "../../utils/validate";
 import type { Prisma, PmCase } from "@prisma/client";
+import { storeRecordFile, recordFileLink, removeRecordFile, type Upload } from "./pm-files.service";
 
 const db = prisma;
 
@@ -237,14 +238,31 @@ export async function addCaseNote(pmUserId: string, participantUserId: string, t
   return db.pmCase.update({ where: { id: c.id }, data: { notes } });
 }
 
-export async function addCaseFile(pmUserId: string, participantUserId: string, name: string, type?: unknown) {
+export async function addCaseFile(pmUserId: string, participantUserId: string, name: string, type?: unknown, upload?: Upload) {
   const c = await requirePmPermission(pmUserId, participantUserId, "VIEW");
   const n = (name ?? "").trim();
   if (!n) throw new BadRequestError("Enter the file name.");
-  // Protected documents keep filename metadata only until secure storage is connected.
   const fileType = (PM_CASE_FILE_TYPES as readonly unknown[]).includes(type) ? (type as string) : "Other";
-  const files = [...(Array.isArray(c.files) ? c.files : []), { id: `f-${Date.now()}`, name: n.slice(0, 200), type: fileType, at: new Date().toISOString() }];
+  const fileId = `f-${Date.now()}`;
+  if (upload) await storeRecordFile(pmUserId, `case:${c.id}:${fileId}`, upload);
+  const files = [...(Array.isArray(c.files) ? c.files : []), { id: fileId, name: n.slice(0, 200), type: fileType, at: new Date().toISOString() }];
   return db.pmCase.update({ where: { id: c.id }, data: { files } });
+}
+
+/** Opening a case file needs the same current participant permission as seeing the case. */
+export async function caseFileLink(pmUserId: string, participantUserId: string, fileId: string) {
+  const c = await requirePmPermission(pmUserId, participantUserId, "VIEW");
+  return recordFileLink(pmUserId, `case:${c.id}:${fileId}`);
+}
+
+export async function attachItemFile(pmUserId: string, id: string, upload: Upload) {
+  const item = await db.pmWorkspaceItem.findFirst({ where: { id, planManagerUserId: pmUserId, kind: "DOCUMENT_RECORD" }, select: { id: true } });
+  if (!item) throw new NotFoundError("Record not found");
+  await storeRecordFile(pmUserId, `item:${id}`, upload);
+}
+
+export async function itemFileLink(pmUserId: string, id: string) {
+  return recordFileLink(pmUserId, `item:${id}`);
 }
 
 export async function archiveCase(pmUserId: string, participantUserId: string, archived: boolean) {
@@ -748,4 +766,5 @@ export async function updateItem(pmUserId: string, id: string, input: PmItemInpu
 export async function deleteItem(pmUserId: string, id: string) {
   const { count } = await db.pmWorkspaceItem.deleteMany({ where: { id, planManagerUserId: pmUserId } });
   if (count === 0) throw new NotFoundError("Record not found");
+  await removeRecordFile(pmUserId, `item:${id}`);
 }

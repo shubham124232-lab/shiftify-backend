@@ -8,6 +8,7 @@
 import { prisma } from "../../lib/prisma";
 import { ForbiddenError, ConflictError } from "../../lib/errors";
 import type { JobStatus, UserRole } from "@prisma/client";
+import { isScheduleTbc } from "../../lib/schedule";
 
 export const INTERNAL_ONLY = "INTERNAL_ONLY";
 export const PAUSED_PREFIX = "PAUSED:";
@@ -49,6 +50,7 @@ export async function assertWorkerFreeAndEligible(
   name = "This worker",
 ) {
   if (applicantRole !== "SUPPORT_WORKER") return;
+  if (isScheduleTbc(job.scheduledStartAt)) return; // no times agreed yet, so nothing can clash
   const overlapping = { id: { not: job.id }, scheduledStartAt: { lt: job.scheduledEndAt }, scheduledEndAt: { gt: job.scheduledStartAt } };
   const confirmedJob = await prisma.supportRequest.findFirst({
     where: {

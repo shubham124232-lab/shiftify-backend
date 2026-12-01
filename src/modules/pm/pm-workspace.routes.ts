@@ -4,7 +4,8 @@ import type { Request, Response } from "express";
 import { asyncHandler } from "../../utils/async-handler";
 import { requireAuth } from "../../middleware/auth.middleware";
 import { requireRole } from "../../middleware/role.middleware";
-import { UnauthorizedError } from "../../lib/errors";
+import { UnauthorizedError, BadRequestError } from "../../lib/errors";
+import { uploadMiddleware } from "../../middleware/upload.middleware";
 import { success } from "../../utils/response";
 import * as svc from "./pm-workspace.service";
 import { parse } from "../../utils/validate";
@@ -23,7 +24,14 @@ router.post("/cases/connect", pm, asyncHandler(async (req: Request, res: Respons
 router.get("/cases/:participantId", pm, asyncHandler(async (req: Request, res: Response) => success(res, await svc.getCase(uid(req), req.params.participantId))));
 router.put("/cases/:participantId", pm, asyncHandler(async (req: Request, res: Response) => success(res, { case: await svc.saveCase(uid(req), req.params.participantId, body(req) as svc.CaseInput) })));
 router.post("/cases/:participantId/notes", pm, asyncHandler(async (req: Request, res: Response) => success(res, { case: await svc.addCaseNote(uid(req), req.params.participantId, String(body(req).text ?? "")) })));
-router.post("/cases/:participantId/files", pm, asyncHandler(async (req: Request, res: Response) => success(res, { case: await svc.addCaseFile(uid(req), req.params.participantId, String(body(req).name ?? ""), body(req).type) })));
+router.post("/cases/:participantId/files", pm, uploadMiddleware.single("file"), asyncHandler(async (req: Request, res: Response) => success(res, { case: await svc.addCaseFile(uid(req), req.params.participantId, String(body(req).name ?? req.file?.originalname ?? ""), body(req).type, req.file) })));
+router.get("/cases/:participantId/files/:fileId", pm, asyncHandler(async (req: Request, res: Response) => success(res, await svc.caseFileLink(uid(req), req.params.participantId, req.params.fileId))));
+router.post("/workspace/items/:id/file", pm, uploadMiddleware.single("file"), asyncHandler(async (req: Request, res: Response) => {
+  if (!req.file) throw new BadRequestError("Choose a file to upload.");
+  await svc.attachItemFile(uid(req), req.params.id, req.file);
+  success(res, { stored: true }, 201);
+}));
+router.get("/workspace/items/:id/file", pm, asyncHandler(async (req: Request, res: Response) => success(res, await svc.itemFileLink(uid(req), req.params.id))));
 router.patch("/cases/:participantId/archive", pm, asyncHandler(async (req: Request, res: Response) => success(res, { case: await svc.archiveCase(uid(req), req.params.participantId, body(req).archived !== false) })));
 
 // Referrals, responses and handoffs
