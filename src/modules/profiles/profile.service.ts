@@ -228,7 +228,13 @@ export async function upsertProviderProfile(userId: string, data: ProviderProfil
     ? { businessVerificationStatus: "NOT_SUBMITTED", businessVerificationReason: null, businessVerifiedAt: null, businessVerificationSubmittedAt: null }
     : {};
 
-  const profileFields = { ...fields, ...(abn !== undefined ? { abn } : {}), ...recheck };
+  const optInChanged = typeof data.smsShiftOptIn === "boolean" && data.smsShiftOptIn !== (existing?.smsShiftOptIn ?? false);
+  const profileFields = {
+    ...fields,
+    ...(abn !== undefined ? { abn } : {}),
+    ...recheck,
+    ...(optInChanged ? { smsShiftOptInAt: data.smsShiftOptIn ? new Date() : null } : {}),
+  };
 
   return prisma.providerProfile.upsert({
     where:  { userId },

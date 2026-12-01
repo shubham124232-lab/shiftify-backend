@@ -453,3 +453,9 @@ export type SaveWorkerNoteInput         = z.infer<typeof saveWorkerNoteSchema>;
 export type BookmarkJobInput            = z.infer<typeof bookmarkJobSchema>;
 export type ExtendJobInput             = z.infer<typeof extendJobSchema>;
 export type CloseConnectionInput        = z.infer<typeof closeConnectionSchema>;
+
+// PATCH /jobs/:id/filled-externally
+export const filledExternallySchema = z.object({
+  note:      z.string().trim().min(1, "Add a private note").max(1000),
+  confirmed: z.literal(true, { message: "Confirm that this support was arranged outside Shiftify" }),
+}).strict();

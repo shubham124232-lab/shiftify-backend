@@ -14,7 +14,7 @@ const participantProfileBaseSchema = z.object({
   fullAddress:                  z.string().max(300).optional(),
   // NDIS
   ndisNumber:                   z.string().max(20).optional(),
-  fundingManagementType:        z.enum(["SELF_MANAGED", "PLAN_MANAGED", "NDIA_MANAGED"]).optional(),
+  fundingManagementType:        z.enum(["SELF_MANAGED", "PLAN_MANAGED", "NDIA_MANAGED", "PRIVATE", "TO_BE_CONFIRMED"]).optional(),
   supportCoordinationFunding:   z.enum(["NONE", "LEVEL_1", "LEVEL_2", "LEVEL_3"]).optional(),
   ndisStartDate:                z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Invalid date").optional(),
   ndisEndDate:                  z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Invalid date").optional(),
@@ -40,6 +40,11 @@ const participantProfileBaseSchema = z.object({
   emergencyContactName:         z.string().max(120).optional(),
   emergencyContactPhone:        phoneOptional,
   emergencyContactRelationship: z.string().max(80).optional(),
+  // Managed participant record (Coordinator demo)
+  supportNeedsSummary:          z.string().max(2000).optional(),
+  communicationPreferences:     z.string().max(2000).optional(),
+  supportGoal:                  z.string().max(1000).optional(),
+  authorisingPersonName:        z.string().max(120).optional(),
   // Declarations
   seekingPlanManager:           z.boolean().optional(),
   privacyPolicyAccepted:        z.boolean().optional(),

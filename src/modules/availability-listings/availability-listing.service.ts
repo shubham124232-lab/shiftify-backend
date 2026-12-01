@@ -1,3 +1,4 @@
+import type { UserRole } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { NotFoundError, ForbiddenError, ApiError } from "../../lib/errors";
 import { hasWorkerBasic } from "../subscriptions/subscription.service";
@@ -16,7 +17,7 @@ export async function createAvailabilityListing(workerUserId: string, data: Crea
   await requireBasicToPublish(workerUserId); // new schedules are created ACTIVE
   await assertWorkerChecksReady(workerUserId);
   return prisma.availabilityListing.create({
-    data: { workerUserId, ...data },
+    data: { workerUserId, ...data, startDate: data.startDate ?? new Date() },
   });
 }
 
@@ -52,13 +53,31 @@ export async function deleteAvailabilityListing(workerUserId: string, id: string
 
 // SW doc Windows 24-25 browse-side — requesters looking for a generally
 // available worker rather than posting a specific job. ACTIVE + not-expired only.
-export async function browseAvailabilityListings(filters: { category?: string; suburb?: string; state?: string }) {
+const AUDIENCE_BY_ROLE: Partial<Record<UserRole, string>> = {
+  PARTICIPANT: "PARTICIPANTS",
+  COORDINATOR: "COORDINATORS",
+  PROVIDER:    "PROVIDERS",
+};
+
+// "Pause when booked": a confirmed booking pauses the schedules the worker marked that way.
+export async function pauseSchedulesOnBooking(workerUserId: string) {
+  await prisma.availabilityListing.updateMany({
+    where: { workerUserId, status: "ACTIVE", expiryMode: "PAUSE_WHEN_BOOKED" },
+    data:  { status: "PAUSED" },
+  });
+}
+
+export async function browseAvailabilityListings(filters: { category?: string; suburb?: string; state?: string }, viewerRole?: UserRole) {
   const now = new Date();
+  const audience = viewerRole ? AUDIENCE_BY_ROLE[viewerRole] : undefined;
   return prisma.availabilityListing.findMany({
     where: {
       status: "ACTIVE",
       visibility: "ALL",
-      OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      AND: [
+        { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+        { OR: [{ audience: null }, ...(audience ? [{ audience }] : [])] },
+      ],
       ...(filters.suburb ? { suburb: { contains: filters.suburb, mode: "insensitive" } } : {}),
       ...(filters.state ? { state: filters.state } : {}),
       ...(filters.category ? { services: { array_contains: filters.category } } : {}),

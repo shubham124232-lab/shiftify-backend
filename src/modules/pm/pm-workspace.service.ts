@@ -11,6 +11,12 @@ import { notify } from "../../lib/notify";
 import { authorityLapsed, nextAuthorityReview } from "../../lib/authority";
 import { NotFoundError, ForbiddenError, BadRequestError, ConflictError, ApiError } from "../../lib/errors";
 import { subscriptionGated } from "../subscriptions/subscription.service";
+import { closeOpenRequest, FILLED_EXTERNALLY } from "../jobs/job.service";
+import {
+  pmCaseDetailsSchema, PM_CASE_FILE_TYPES,
+  type CloseReferralInput, type ReferralRecordInput, type PmItemInput,
+} from "../../validators/pm-workspace.schema";
+import { parse } from "../../utils/validate";
 import type { Prisma, PmCase } from "@prisma/client";
 
 const db = prisma;
@@ -99,6 +105,7 @@ function initials(name: string) {
 export interface CaseInput {
   preferredName?: string; area?: string; fundingRoute?: string; authorisingRole?: string; authorisingPerson?: string;
   sourcingAuthority?: boolean; permissions?: string[];
+  details?: unknown;
 }
 
 /** Create the case or request changed permissions. Asking for anything new sends it back to the participant. */
@@ -123,6 +130,8 @@ export async function saveCase(pmUserId: string, participantUserId: string, inpu
     // Narrowing permissions takes effect at once; widening waits for the participant.
     ...(needsApproval ? { permissionStatus: "PENDING" } : { approvedPermissions: approved.filter((p) => requested.includes(p)) }),
     revokedAt: null,
+    // Sent only by clients that collect the extra case fields; otherwise the stored values are kept.
+    ...(input.details !== undefined ? { details: parse(pmCaseDetailsSchema, input.details) as Prisma.InputJsonValue } : {}),
   };
   const saved: CaseRow = await db.pmCase.upsert({
     where: { planManagerUserId_participantUserId: { planManagerUserId: pmUserId, participantUserId } },
@@ -168,7 +177,8 @@ export async function getCase(pmUserId: string, participantUserId: string) {
     select: { id: true, title: true, status: true, urgency: true, scheduledStartAt: true, visibilityTarget: true, _count: { select: { applications: true } } },
   }) : [];
   return {
-    case: approved ? c : { ...c, notes: [], files: [], preferredName: null, fundingRoute: null },
+    case: approved ? c : { ...c, notes: [], files: [], preferredName: null, fundingRoute: null, details: {} },
+    fileTypes: PM_CASE_FILE_TYPES,
     participant: { id: participant?.id, name: approved ? (c.preferredName || participant?.name) : initials(participant?.name ?? ""), suburb: c.area || participant?.defaultSuburb || null },
     referrals,
     permissionLabels: PM_PERMISSION_LABELS,
@@ -183,12 +193,13 @@ export async function addCaseNote(pmUserId: string, participantUserId: string, t
   return db.pmCase.update({ where: { id: c.id }, data: { notes } });
 }
 
-export async function addCaseFile(pmUserId: string, participantUserId: string, name: string) {
+export async function addCaseFile(pmUserId: string, participantUserId: string, name: string, type?: unknown) {
   const c = await requirePmPermission(pmUserId, participantUserId, "VIEW");
   const n = (name ?? "").trim();
   if (!n) throw new BadRequestError("Enter the file name.");
   // Protected documents keep filename metadata only until secure storage is connected.
-  const files = [...(Array.isArray(c.files) ? c.files : []), { id: `f-${Date.now()}`, name: n.slice(0, 200), at: new Date().toISOString() }];
+  const fileType = (PM_CASE_FILE_TYPES as readonly unknown[]).includes(type) ? (type as string) : "Other";
+  const files = [...(Array.isArray(c.files) ? c.files : []), { id: `f-${Date.now()}`, name: n.slice(0, 200), type: fileType, at: new Date().toISOString() }];
   return db.pmCase.update({ where: { id: c.id }, data: { files } });
 }
 
@@ -244,8 +255,15 @@ export async function respondToPmCase(participantUserId: string, caseId: string,
 // ─── Referral handoff ─────────────────────────────────────────────────────────
 
 export type HandoffStage = "RESPONSE" | "PROPOSED" | "PARTICIPANT_APPROVED" | "PARTICIPANT_DECLINED" | "PROFESSIONAL_ACCEPTED" | "PROFESSIONAL_DECLINED" | "CONNECTED" | "GAP_REOPENED";
+export const AGREEMENT_STATUSES = ["NOT_REQUESTED", "REQUESTED", "SENT_TO_PARTICIPANT", "AWAITING_SIGNATURE", "ARRANGED", "DISCOVERY_EXCEPTION"] as const;
+export const BILLING_STATUSES = ["NOT_CONFIRMED", "CONTACT_REQUESTED", "CONFIRMED"] as const;
+type AgreementStatus = (typeof AGREEMENT_STATUSES)[number];
+type BillingStatus = (typeof BILLING_STATUSES)[number];
+const oneOf = <T extends string>(list: readonly T[], v: unknown): T | null => (list as readonly unknown[]).includes(v) ? (v as T) : null;
+
 export interface Readiness {
-  agreement?: "ARRANGED" | "DISCOVERY_EXCEPTION" | null;
+  agreement?: AgreementStatus | null;
+  billingStatus?: BillingStatus | null;
   billingRoute?: string | null;
   billingContact?: string | null;
   documentsReviewed?: boolean;
@@ -272,7 +290,7 @@ export const handoffOf = (app: { applicationData: unknown }): Handoff => {
 export function readinessMissing(h: Handoff): string[] {
   const r = h.readiness ?? {};
   const missing: string[] = [];
-  if (!r.agreement) missing.push("Agreement");
+  if (r.agreement !== "ARRANGED" && r.agreement !== "DISCOVERY_EXCEPTION") missing.push("Agreement");
   if (!r.billingRoute?.trim() || !r.billingContact?.trim()) missing.push("Billing route and contact");
   if (!r.documentsReviewed) missing.push("Documents reviewed");
   if (!r.handoverContact?.trim()) missing.push("Handover contact");
@@ -309,6 +327,13 @@ export async function proposeToParticipant(pmUserId: string, jobId: string, appI
   if (job.applicationDeadlineAt && job.applicationDeadlineAt < new Date()) throw new BadRequestError("The response deadline for this referral has passed.");
   const h = handoffOf(app);
   if (h.stage !== "RESPONSE" && h.stage !== "GAP_REOPENED") throw new ConflictError("This response has already been proposed to the participant.");
+  const others = await prisma.jobApplication.findMany({
+    where: { jobId, id: { not: appId }, status: { notIn: ["DECLINED", "WITHDRAWN"] } },
+    select: { applicationData: true },
+  });
+  if (others.some((o) => ["PROPOSED", "PARTICIPANT_APPROVED", "CONNECTED"].includes(handoffOf(o).stage))) {
+    throw new ConflictError("This referral already has an active proposal. Finish or reopen it before proposing another professional.");
+  }
   const updated = await saveHandoff(appId, app, { ...h, stage: "PROPOSED", proposedAt: new Date().toISOString(), reason: null }, "SHORTLISTED");
   void notify.sendPushNotification(job.forParticipantUserId, "Your Plan Manager proposed a support option",
     `Review the proposed option for "${job.title}" and choose whether to go ahead.`, { jobId }, "JOB_SHORTLISTED");
@@ -404,7 +429,8 @@ export async function updateReadiness(pmUserId: string, jobId: string, appId: st
   const h = handoffOf(app);
   const r: Readiness = {
     ...(h.readiness ?? {}),
-    ...(input.agreement !== undefined ? { agreement: input.agreement === "ARRANGED" || input.agreement === "DISCOVERY_EXCEPTION" ? input.agreement : null } : {}),
+    ...(input.agreement !== undefined ? { agreement: oneOf(AGREEMENT_STATUSES, input.agreement) } : {}),
+    ...(input.billingStatus !== undefined ? { billingStatus: oneOf(BILLING_STATUSES, input.billingStatus) } : {}),
     ...(input.billingRoute !== undefined ? { billingRoute: input.billingRoute?.slice(0, 200) ?? null } : {}),
     ...(input.billingContact !== undefined ? { billingContact: input.billingContact?.slice(0, 200) ?? null } : {}),
     ...(input.documentsReviewed !== undefined ? { documentsReviewed: !!input.documentsReviewed } : {}),
@@ -525,4 +551,112 @@ export async function myHandoffActions(userId: string, jobId: string) {
     const respondBy = role === "PROFESSIONAL" ? handoffRespondBy(h, job.scheduledStartAt)?.toISOString() ?? null : null;
     return { appId: a.id, role, stage: h.stage, pending, respondBy, professional: a.applicant.providerProfile?.businessName || a.applicant.name };
   }).filter((x) => x.stage !== "RESPONSE");
+}
+
+// ─── Closing a referral ───────────────────────────────────────────────────────
+
+const CLOSE_AS = {
+  CANCELLED:         { outcome: "CANCELLED",      category: "PM_CANCELLED" },
+  SERVICE_GAP:       { outcome: "UNFILLED",       category: "PM_SERVICE_GAP" },
+  CLOSED_EXTERNALLY: { outcome: "NOT_PROCEEDING", category: FILLED_EXTERNALLY },
+} as const;
+
+async function ownReferral(pmUserId: string, jobId: string) {
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { id: true, postedByUserId: true, forParticipantUserId: true } });
+  if (!job) throw new NotFoundError("Referral not found");
+  if (job.postedByUserId !== pmUserId) throw new ForbiddenError("This isn't your referral.");
+  return job;
+}
+
+/** Closing a referral records the outcome only; it cancels no service agreement or existing support. */
+export async function closeReferral(pmUserId: string, jobId: string, input: CloseReferralInput) {
+  const job = await ownReferral(pmUserId, jobId);
+  await requirePmPermission(pmUserId, job.forParticipantUserId, "RECORD_OUTCOMES");
+  return closeOpenRequest(jobId, pmUserId, { ...CLOSE_AS[input.outcome], note: input.reason });
+}
+
+// ─── Private referral record: owner, follow-up date and notes ─────────────────
+
+export async function getReferralRecord(pmUserId: string, jobId: string) {
+  await ownReferral(pmUserId, jobId);
+  const record = await db.pmReferralRecord.findUnique({ where: { jobId } });
+  return record ?? { jobId, planManagerUserId: pmUserId, ownerTeamMemberId: null, followUpAt: null, notes: [] };
+}
+
+export async function saveReferralRecord(pmUserId: string, jobId: string, input: ReferralRecordInput) {
+  const job = await ownReferral(pmUserId, jobId);
+  await requirePmPermission(pmUserId, job.forParticipantUserId, "VIEW");
+  if (input.ownerTeamMemberId) {
+    const member = await db.orgTeamMember.findFirst({
+      where: { id: input.ownerTeamMemberId, ownerUserId: pmUserId, ownerRole: "PLAN_MANAGER", status: { not: "DEACTIVATED" }, assignedCaseIds: { has: job.forParticipantUserId } },
+      select: { id: true },
+    });
+    if (!member) throw new BadRequestError("Choose a team member who is assigned to this participant case.");
+  }
+  const data = {
+    ...(input.ownerTeamMemberId !== undefined ? { ownerTeamMemberId: input.ownerTeamMemberId } : {}),
+    ...(input.followUpAt !== undefined ? { followUpAt: input.followUpAt ? new Date(input.followUpAt) : null } : {}),
+  };
+  return db.pmReferralRecord.upsert({ where: { jobId }, create: { jobId, planManagerUserId: pmUserId, ...data }, update: data });
+}
+
+export async function addReferralNote(pmUserId: string, jobId: string, note: string) {
+  const job = await ownReferral(pmUserId, jobId);
+  await requirePmPermission(pmUserId, job.forParticipantUserId, "VIEW");
+  const current = await db.pmReferralRecord.findUnique({ where: { jobId }, select: { notes: true } });
+  const notes = [...(Array.isArray(current?.notes) ? current.notes : []), { id: `n-${Date.now()}`, text: note, at: new Date().toISOString() }] as Prisma.InputJsonValue;
+  return db.pmReferralRecord.upsert({ where: { jobId }, create: { jobId, planManagerUserId: pmUserId, notes }, update: { notes } });
+}
+
+/** Follow-up dates for the Follow-up Calendar. */
+export async function listFollowUps(pmUserId: string) {
+  const records = await db.pmReferralRecord.findMany({ where: { planManagerUserId: pmUserId, followUpAt: { not: null } }, orderBy: { followUpAt: "asc" }, take: 200 });
+  const jobs = await prisma.supportRequest.findMany({ where: { id: { in: records.map((r) => r.jobId) }, postedByUserId: pmUserId }, select: { id: true, title: true } });
+  const titles = new Map(jobs.map((j) => [j.id, j.title]));
+  return records.filter((r) => titles.has(r.jobId)).map((r) => ({ jobId: r.jobId, title: titles.get(r.jobId)!, followUpAt: r.followUpAt }));
+}
+
+// ─── Reports ──────────────────────────────────────────────────────────────────
+
+/** The four report tiles, open needs per participant and the rows for the CSV export. Approved cases only. */
+export async function getReport(pmUserId: string) {
+  const [cases, referrals] = await Promise.all([listCases(pmUserId), listWorkspaceReferrals(pmUserId)]);
+  const visible = new Map(cases.filter((c) => c.approvedPermissions.includes("VIEW")).map((c) => [c.participant.id, c.participant.name]));
+  const rows = referrals.filter((r) => visible.has(r.forParticipantUserId));
+  const count = (list: typeof rows, display: string) => list.filter((r) => r.display === display).length;
+  return {
+    totals: {
+      openReferrals: count(rows, "Live"),
+      unresolvedGaps: count(rows, "Gap reopened"),
+      pendingReadiness: rows.filter((r) => r.display === "Proposed to participant" || r.display === "Offer sent").length,
+      connected: count(rows, "Connected"),
+    },
+    openNeeds: [...visible].map(([participantId, name]) => {
+      const own = rows.filter((r) => r.forParticipantUserId === participantId);
+      return { participantId, name, openReferrals: count(own, "Live"), gaps: count(own, "Gap reopened") };
+    }),
+    rows: rows.map((r) => ({ title: r.title, participant: visible.get(r.forParticipantUserId)!, service: r.category, status: r.display, area: r.suburb })),
+  };
+}
+
+// ─── Documents & templates ────────────────────────────────────────────────────
+
+export async function listItems(pmUserId: string) {
+  return db.pmWorkspaceItem.findMany({ where: { planManagerUserId: pmUserId }, orderBy: { updatedAt: "desc" }, take: 500 });
+}
+
+export async function createItem(pmUserId: string, input: PmItemInput) {
+  return db.pmWorkspaceItem.create({ data: { planManagerUserId: pmUserId, ...input } });
+}
+
+export async function updateItem(pmUserId: string, id: string, input: PmItemInput) {
+  const item = await db.pmWorkspaceItem.findFirst({ where: { id, planManagerUserId: pmUserId }, select: { kind: true } });
+  if (!item) throw new NotFoundError("Record not found");
+  if ((item.kind === "DOCUMENT_RECORD") !== (input.kind === "DOCUMENT_RECORD")) throw new BadRequestError("A template can't be changed into a document record.");
+  return db.pmWorkspaceItem.update({ where: { id }, data: input });
+}
+
+export async function deleteItem(pmUserId: string, id: string) {
+  const { count } = await db.pmWorkspaceItem.deleteMany({ where: { id, planManagerUserId: pmUserId } });
+  if (count === 0) throw new NotFoundError("Record not found");
 }

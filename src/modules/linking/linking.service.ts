@@ -195,6 +195,11 @@ export async function createParticipant(input: {
   authorisingPersonName?: string;
   authorisingPersonRelationship?: string;
   authorisingPersonNote?: string;
+  fundingManagementType?: string;
+  supportNeedsSummary?: string;
+  communicationPreferences?: string;
+  riskSafetyNotes?: string;
+  supportGoal?: string;
 }): Promise<ManagedAccountResult> {
   // No credentials supplied (SC-N01–N04 collect none): use an internal identifier
   // and an unguessable password nobody is told, so no usable login exists yet.
@@ -219,6 +224,11 @@ export async function createParticipant(input: {
       authorisingPersonName: input.authorisingPersonName,
       authorisingPersonRelationship: input.authorisingPersonRelationship,
       authorisingPersonNote: input.authorisingPersonNote,
+      fundingManagementType: input.fundingManagementType,
+      supportNeedsSummary: input.supportNeedsSummary,
+      communicationPreferences: input.communicationPreferences,
+      riskSafetyNotes: input.riskSafetyNotes,
+      supportGoal: input.supportGoal,
       authorityConfirmedAt: new Date(),
       authorityConfirmedByUserId: input.parentUserId,
       infoAccuracyConfirmedAt: new Date(),

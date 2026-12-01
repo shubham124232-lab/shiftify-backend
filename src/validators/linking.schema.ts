@@ -50,6 +50,11 @@ export const createParticipantSchema = managedAccountSchema
     authorisingPersonName: z.string().min(1).max(120).optional(),
     authorisingPersonRelationship: z.string().min(1).max(120).optional(),
     authorisingPersonNote: z.string().max(500).optional(),
+    fundingManagementType: z.enum(["SELF_MANAGED", "PLAN_MANAGED", "NDIA_MANAGED", "PRIVATE", "TO_BE_CONFIRMED"]).optional(),
+    supportNeedsSummary: z.string().max(2000).optional(),
+    communicationPreferences: z.string().max(2000).optional(),
+    riskSafetyNotes: z.string().max(1000).optional(),
+    supportGoal: z.string().max(1000).optional(),
     // SC-N03 — two separate confirmations
     authorityConfirmed: z.literal(true, {
       message: "You must confirm you're authorised to source support for this participant",
@@ -59,9 +64,9 @@ export const createParticipantSchema = managedAccountSchema
     }),
   })
   .refine(
-    (data) => data.participantType === "PARTICIPANT" || (!!data.authorisingPersonName && !!data.authorisingPersonRelationship),
+    (data) => data.participantType === "PARTICIPANT" || !!data.authorisingPersonName,
     {
-      message: "Authorising person's name and relationship are required for this authority type",
+      message: "Authorising person's name is required for this authority type",
       path: ["authorisingPersonName"],
     },
   );

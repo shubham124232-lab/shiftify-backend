@@ -25,6 +25,8 @@ router.patch ("/meet-and-greet/:magId/respond",       asyncHandler(ctrl.respondT
 router.patch ("/change-request/:changeRequestId/respond", asyncHandler(ctrl.respondToJobChange));
 router.get   ("/:id",                                 asyncHandler(ctrl.getJob));
 router.patch ("/:id",                                 asyncHandler(ctrl.updateDraftJob));
+router.delete("/:id",                                 asyncHandler(ctrl.deleteDraftJob));
+router.get   ("/:id/activity",                        asyncHandler(ctrl.getJobActivity));
 router.patch ("/:id/cancel",                          asyncHandler(ctrl.cancelJob));
 router.post  ("/:id/replacement",                     asyncHandler(ctrl.createReplacementRequest));
 router.post  ("/:id/duplicate",                       asyncHandler(ctrl.duplicateJob));
@@ -68,6 +70,7 @@ router.patch ("/:id/resume",                          asyncHandler(ctrl.resumeJo
 router.patch ("/:id/extend",                          asyncHandler(ctrl.extendJob));
 router.post  ("/:id/rebroadcast",                     asyncHandler(ctrl.rebroadcastJob));
 router.patch ("/:id/close-connection",                asyncHandler(ctrl.closeConnection));
+router.patch ("/:id/filled-externally",               asyncHandler(ctrl.markFilledExternally));
 router.patch ("/:id/save",                            blockManagedSelfService, asyncHandler(ctrl.bookmarkJob));
 router.delete("/:id/save",                            blockManagedSelfService, asyncHandler(ctrl.removeBookmark));
 router.patch ("/:id/running-late",                    asyncHandler(ctrl.notifyRunningLate));

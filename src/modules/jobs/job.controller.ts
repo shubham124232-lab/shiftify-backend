@@ -22,6 +22,7 @@ import {
   workerPaymentStatusSchema,
   respondChangeRequestSchema,
   closeConnectionSchema,
+  filledExternallySchema,
   extendJobSchema,
   notifyRunningLateSchema,
   saveWorkerNoteSchema,
@@ -104,6 +105,26 @@ export async function updateDraftJob(req: Request, res: Response): Promise<void>
   const data = parse(updateDraftJobSchema, req.body);
   const job = await svc.updateDraftJob(req.params.id, req.user.id, data);
   success(res, { job });
+}
+
+// DELETE /jobs/:id — unpublished drafts only
+export async function deleteDraftJob(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  await svc.deleteDraftJob(req.params.id, req.user.id);
+  success(res, { removed: true });
+}
+
+// GET /jobs/:id/activity
+export async function getJobActivity(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, { activity: await svc.getJobActivity(req.params.id, req.user.id) });
+}
+
+// PATCH /jobs/:id/filled-externally
+export async function markFilledExternally(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const { note } = parse(filledExternallySchema, req.body);
+  success(res, { job: await svc.markFilledExternally(req.params.id, req.user.id, note) });
 }
 
 // PATCH /jobs/:id/publish

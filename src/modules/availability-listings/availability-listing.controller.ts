@@ -27,7 +27,7 @@ export async function browseAvailabilityListings(req: Request, res: Response): P
     category: typeof category === "string" ? category : undefined,
     suburb:   typeof suburb   === "string" ? suburb   : undefined,
     state:    typeof state    === "string" ? state    : undefined,
-  });
+  }, req.activeRole);
   success(res, { listings });
 }
 

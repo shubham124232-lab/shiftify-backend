@@ -24,6 +24,8 @@ import {
 } from "./provider-staffing";
 import { notifyMatchingSavedSearches } from "../saved-searches/saved-search.service";
 import { assertCoordinatorPermission } from "../coordinator-connections/coordinator-connection.service";
+import { assertNotDoNotInvite, listDoNotInviteIds } from "../saved-professionals/saved-professional.service";
+import { pauseSchedulesOnBooking } from "../availability-listings/availability-listing.service";
 import { isBlockedFromMessaging } from "../users/block.service";
 import { resolveJobCentroid } from "../../lib/au-postcode-centroids";
 import { haversineKm } from "../../lib/geo";
@@ -202,6 +204,10 @@ function withContactDetails<T extends {
     lat: canSeeAddress ? job.lat : null,
     lng: canSeeAddress ? job.lng : null,
     workerPrivateNote: canSeeWorkerNote ? (job.workerPrivateNote ?? null) : null,
+    // "Filled externally" carries the poster's private note: applicants never receive it.
+    ...("closedReasonCategory" in job && PRIVATE_CLOSE_CATEGORIES.includes(String(job.closedReasonCategory)) && userId !== job.postedByUserId
+      ? { closedFeedback: null }
+      : {}),
     forParticipant: job.forParticipant
       ? {
           ...job.forParticipant,
@@ -1655,7 +1661,11 @@ async function reinvitePreviousApplicants(originalJobId: string, newJobId: strin
     distinct: ["applicantUserId"],
   });
 
+  const replacement = await prisma.supportRequest.findUnique({ where: { id: newJobId }, select: { forParticipantUserId: true } });
+  const blocked = await listDoNotInviteIds(posterId, replacement?.forParticipantUserId ?? null);
+
   for (const { applicantUserId } of priorApplicants) {
+    if (blocked.has(applicantUserId)) continue;
     try {
       const invite = await prisma.jobInvite.create({
         data: {
@@ -1817,6 +1827,58 @@ function repostReviewOf(prefs: unknown): RepostReview | null {
 // SC-PT05 "Repeat support" — change date/time, service/tasks, requirements,
 // funding/rate or convert-to-recurring on a still-DRAFT (not yet published)
 // duplicated job, before the poster publishes it.
+
+// "Remove draft": only the poster, only while it has never been published to anyone.
+export async function deleteDraftJob(jobId: string, posterId: string) {
+  const job = await prisma.supportRequest.findUnique({
+    where:  { id: jobId },
+    select: { postedByUserId: true, status: true, _count: { select: { applications: true, featuredShiftPurchases: true } } },
+  });
+  if (!job) throw new NotFoundError("We couldn't find that job. It may have been removed.");
+  if (job.postedByUserId !== posterId) throw new ForbiddenError("Only the original poster can remove this draft");
+  if (job.status !== "DRAFT" || job._count.applications > 0 || job._count.featuredShiftPurchases > 0) {
+    throw new BadRequestError("Only an unpublished draft with no responses or purchases can be removed. Cancel the request instead.");
+  }
+  // Status is repeated in the filter so a draft published at the same moment is never deleted.
+  const { count } = await prisma.supportRequest.deleteMany({ where: { id: jobId, status: "DRAFT" } });
+  if (count === 0) throw new BadRequestError("This draft has just been published and can no longer be removed.");
+}
+
+// "Activity" timeline on a request, built from what is already recorded. Poster or authorised manager only.
+export async function getJobActivity(jobId: string, userId: string) {
+  const job = await prisma.supportRequest.findUnique({
+    where:  { id: jobId },
+    select: {
+      postedByUserId: true, forParticipantUserId: true,
+      createdAt: true, selectedAt: true, workerConfirmedAt: true, startedAt: true,
+      completedAt: true, confirmedAt: true, cancelledAt: true, closedAt: true,
+      selectedApplicant: { select: { name: true } },
+      applications: { select: { createdAt: true, applicant: { select: { name: true } } } },
+      jobInvites:   { select: { createdAt: true, invitedUser: { select: { name: true } } } },
+    },
+  });
+  if (!job) throw new NotFoundError("We couldn't find that job. It may have been removed.");
+  // The poster and the participant see it; anyone else needs a coordinator connection that allows viewing.
+  if (job.postedByUserId !== userId && job.forParticipantUserId !== userId) {
+    await assertCoordinatorPermission(userId, job.forParticipantUserId, "canViewInfo");
+  }
+
+  const events: { type: string; at: Date; name: string | null }[] = [];
+  const add = (type: string, at: Date | null, name: string | null = null) => {
+    if (at) events.push({ type, at, name });
+  };
+  add("CREATED", job.createdAt);
+  for (const invite of job.jobInvites) add("INVITED", invite.createdAt, invite.invitedUser.name);
+  for (const application of job.applications) add("RESPONSE_RECEIVED", application.createdAt, application.applicant.name);
+  add("OFFER_SENT", job.selectedAt, job.selectedApplicant?.name ?? null);
+  add("CONFIRMED", job.workerConfirmedAt, job.selectedApplicant?.name ?? null);
+  add("STARTED", job.startedAt);
+  add("COMPLETED", job.completedAt);
+  add("COMPLETION_CONFIRMED", job.confirmedAt);
+  add("CANCELLED", job.cancelledAt);
+  add("CLOSED", job.closedAt);
+  return events.sort((a, b) => a.at.getTime() - b.at.getTime());
+}
 
 export async function updateDraftJob(
   jobId: string,
@@ -2157,6 +2219,11 @@ export async function selectApplicant(jobId: string, appId: string, posterId: st
 
   // Provider staffing request: "Send offer" only — the worker accepts, then the Provider confirms (confirmProviderOffer).
   if (isProviderStaffing(job!)) return sendProviderOffer(job!, app);
+
+  await assertNotDoNotInvite(posterId, app.applicantUserId, job!.forParticipantUserId);
+
+  // Same switch-controlled check as the confirm steps: an individual worker needs current checks and a review.
+  if (app.applicantRole === "SUPPORT_WORKER") await assertEngagementReady(posterId, app.applicantUserId, jobId);
 
   // 3-step flow (client demos, 18 Nov 2026): selecting a response is "Send offer". The booking is confirmed when the
   // worker/Provider accepts (confirmAssignment) before the offer deadline. Other applicants stay open until then,
@@ -2506,6 +2573,8 @@ export async function sendDirectOffer(jobId: string, posterId: string, activeRol
   if (target.accountType === "MANAGED") throw new BadRequestError("Employed workers are rostered by their Provider. Send the offer to the Provider instead.");
   const role: UserRole | null = target.roles.some((r) => r.role === "PROVIDER") ? "PROVIDER" : target.roles.some((r) => r.role === "SUPPORT_WORKER") ? "SUPPORT_WORKER" : null;
   if (!role) throw new BadRequestError("Offers can only be sent to a support worker or a Provider.");
+  // Checked before an application is written, so a blocked offer leaves nothing behind.
+  await assertNotDoNotInvite(posterId, targetUserId, job!.forParticipantUserId);
 
   const existing = await prisma.jobApplication.findUnique({ where: { jobId_applicantUserId: { jobId, applicantUserId: targetUserId } } });
   const app = existing
@@ -2630,7 +2699,11 @@ export async function listRosterableWorkers(jobId: string, providerId: string) {
 export async function confirmAssignment(jobId: string, userId: string, input: { workerUserId?: string; rosterAuthorityConfirmed?: boolean; handoverConfirmed?: boolean } = {}) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
-  if (isProviderStaffing(job!) && job!.status === "OPEN") return acceptProviderOffer(job!, userId);
+  if (isProviderStaffing(job!) && job!.status === "OPEN") {
+    const accepted = await acceptProviderOffer(job!, userId);
+    await pauseSchedulesOnBooking(userId);
+    return accepted;
+  }
   // A managed worker can't accept for themselves — the selected provider accepts on their behalf (route blocks MANAGED callers).
   if (job!.selectedApplicantUserId !== userId) {
     throw new ForbiddenError("Only the person or Provider this offer was sent to can accept it");
@@ -2680,6 +2753,8 @@ export async function confirmAssignment(jobId: string, userId: string, input: { 
       data:  { status: "REQUEST_FILLED" },
     }),
   ]);
+
+  await pauseSchedulesOnBooking(assignedWorkerUserId ?? userId);
 
   const who = workerName ? `${acceptor?.name ?? "The Provider"} (${workerName} attending)` : acceptor?.name ?? "Your selected worker";
   void notify.sendPushNotification(
@@ -3142,6 +3217,60 @@ export async function listMyConnections(userId: string) {
 // ─── Close connection (SW doc Window 38) ───────────────────────────────────────
 // A lightweight marketplace-outcome tag, independent of job.status — explicitly
 // NOT proof of delivery or payment approval (§17). Poster-only.
+
+// "Mark filled externally" / "Record external connection": the poster arranged the support outside
+// Shiftify. The request closes, waiting responses are told, and the note stays private to the poster.
+export const FILLED_EXTERNALLY = "FILLED_EXTERNALLY";
+// Closing reasons carrying a note that only the poster may read.
+const PRIVATE_CLOSE_CATEGORIES = [FILLED_EXTERNALLY, "PM_CANCELLED", "PM_SERVICE_GAP"];
+
+export async function markFilledExternally(jobId: string, posterId: string, note: string) {
+  return closeOpenRequest(jobId, posterId, { outcome: "NOT_PROCEEDING", category: FILLED_EXTERNALLY, note });
+}
+
+export async function closeOpenRequest(
+  jobId: string,
+  posterId: string,
+  close: { outcome: "NOT_PROCEEDING" | "CANCELLED" | "UNFILLED"; category: string; note: string },
+) {
+  const job = await prisma.supportRequest.findUnique({
+    where:   { id: jobId },
+    include: { applications: { select: { applicantUserId: true, status: true } } },
+  });
+  requireJob(job, jobId);
+  if (job!.postedByUserId !== posterId) throw new ForbiddenError("Only the poster can close this request");
+  await assertCoordinatorJobPermission(job!, posterId, "canConfirmBookings");
+  if (job!.status !== "OPEN" || job!.selectedApplicantUserId) {
+    throw new BadRequestError("Only a live request without an offer or confirmed support can be closed this way. Withdraw the offer or cancel instead.");
+  }
+
+  const now = new Date();
+  // Status and "no offer" are repeated in the filter so a simultaneous offer is never overwritten.
+  const { count } = await prisma.supportRequest.updateMany({
+    where: { id: jobId, status: "OPEN", selectedApplicantUserId: null },
+    data: {
+      status:               "CANCELLED",
+      cancelledAt:          now,
+      cancelledByUserId:    posterId,
+      closedOutcome:        close.outcome,
+      closedReasonCategory: close.category,
+      closedFeedback:       close.note,
+      closedAt:             now,
+    },
+  });
+  if (count === 0) throw new BadRequestError("This request has just changed. Refresh and try again.");
+
+  for (const a of job!.applications.filter((x) => ["INTERESTED", "SHORTLISTED"].includes(x.status))) {
+    void notify.sendPushNotification(
+      a.applicantUserId,
+      "Request closed",
+      `"${job!.title}" has been closed by the poster and is no longer taking responses.`,
+      { jobId },
+      "JOB_CANCELLED",
+    );
+  }
+  return prisma.supportRequest.findUnique({ where: { id: jobId }, select: JOB_WRITE_SELECT });
+}
 
 export async function closeConnection(jobId: string, posterId: string, input: CloseConnectionInput) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });

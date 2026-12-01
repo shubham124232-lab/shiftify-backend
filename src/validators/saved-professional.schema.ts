@@ -16,7 +16,14 @@ export const createSavedProfessionalSchema = z.object({
   note:               z.string().max(300).optional(),
   listType:           z.enum(SAVED_PROFESSIONAL_LIST_TYPES).default("GENERAL"),
   forParticipantUserId: z.string().uuid().optional(),
+  tags:               z.array(z.string().trim().min(1).max(40)).max(10).optional(),
 }).strict();
+
+export const updateSavedProfessionalSchema = z.object({
+  note: z.string().max(300).nullable().optional(),
+  tags: z.array(z.string().trim().min(1).max(40)).max(10).optional(),
+}).strict();
+export type UpdateSavedProfessionalInput = z.infer<typeof updateSavedProfessionalSchema>;
 
 export type CreateSavedProfessionalInput = z.infer<typeof createSavedProfessionalSchema>;
 

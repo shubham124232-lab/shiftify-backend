@@ -7,6 +7,8 @@ import { requireRole } from "../../middleware/role.middleware";
 import { UnauthorizedError } from "../../lib/errors";
 import { success } from "../../utils/response";
 import * as svc from "./pm-workspace.service";
+import { parse } from "../../utils/validate";
+import { closeReferralSchema, referralRecordSchema, referralNoteSchema, pmItemSchema } from "../../validators/pm-workspace.schema";
 
 const router = Router();
 router.use(requireAuth);
@@ -20,7 +22,7 @@ router.post("/cases/connect", pm, asyncHandler(async (req: Request, res: Respons
 router.get("/cases/:participantId", pm, asyncHandler(async (req: Request, res: Response) => success(res, await svc.getCase(uid(req), req.params.participantId))));
 router.put("/cases/:participantId", pm, asyncHandler(async (req: Request, res: Response) => success(res, { case: await svc.saveCase(uid(req), req.params.participantId, body(req) as svc.CaseInput) })));
 router.post("/cases/:participantId/notes", pm, asyncHandler(async (req: Request, res: Response) => success(res, { case: await svc.addCaseNote(uid(req), req.params.participantId, String(body(req).text ?? "")) })));
-router.post("/cases/:participantId/files", pm, asyncHandler(async (req: Request, res: Response) => success(res, { case: await svc.addCaseFile(uid(req), req.params.participantId, String(body(req).name ?? "")) })));
+router.post("/cases/:participantId/files", pm, asyncHandler(async (req: Request, res: Response) => success(res, { case: await svc.addCaseFile(uid(req), req.params.participantId, String(body(req).name ?? ""), body(req).type) })));
 router.patch("/cases/:participantId/archive", pm, asyncHandler(async (req: Request, res: Response) => success(res, { case: await svc.archiveCase(uid(req), req.params.participantId, body(req).archived !== false) })));
 
 // Referrals, responses and handoffs
@@ -32,6 +34,20 @@ router.patch("/referrals/:jobId/responses/:appId/readiness", pm, asyncHandler(as
 router.patch("/referrals/:jobId/responses/:appId/reissue", pm, asyncHandler(async (req: Request, res: Response) => success(res, { application: await svc.reissueHandoff(uid(req), req.params.jobId, req.params.appId) })));
 router.patch("/referrals/:jobId/responses/:appId/connected", pm, asyncHandler(async (req: Request, res: Response) => success(res, { application: await svc.recordConnected(uid(req), req.params.jobId, req.params.appId) })));
 router.patch("/referrals/:jobId/responses/:appId/reopen", pm, asyncHandler(async (req: Request, res: Response) => success(res, { application: await svc.reopenGap(uid(req), req.params.jobId, req.params.appId, String(body(req).reason ?? "")) })));
+
+// Closing, private referral record and follow-ups
+router.patch("/referrals/:jobId/close", pm, asyncHandler(async (req: Request, res: Response) => success(res, { job: await svc.closeReferral(uid(req), req.params.jobId, parse(closeReferralSchema, req.body)) })));
+router.get("/referrals/:jobId/record", pm, asyncHandler(async (req: Request, res: Response) => success(res, { record: await svc.getReferralRecord(uid(req), req.params.jobId) })));
+router.put("/referrals/:jobId/record", pm, asyncHandler(async (req: Request, res: Response) => success(res, { record: await svc.saveReferralRecord(uid(req), req.params.jobId, parse(referralRecordSchema, req.body)) })));
+router.post("/referrals/:jobId/record/notes", pm, asyncHandler(async (req: Request, res: Response) => success(res, { record: await svc.addReferralNote(uid(req), req.params.jobId, parse(referralNoteSchema, req.body).text) })));
+router.get("/workspace/follow-ups", pm, asyncHandler(async (req: Request, res: Response) => success(res, { followUps: await svc.listFollowUps(uid(req)) })));
+
+// Reports, documents and templates
+router.get("/workspace/report", pm, asyncHandler(async (req: Request, res: Response) => success(res, { report: await svc.getReport(uid(req)) })));
+router.get("/workspace/items", pm, asyncHandler(async (req: Request, res: Response) => success(res, { items: await svc.listItems(uid(req)) })));
+router.post("/workspace/items", pm, asyncHandler(async (req: Request, res: Response) => success(res, { item: await svc.createItem(uid(req), parse(pmItemSchema, req.body)) }, 201)));
+router.put("/workspace/items/:id", pm, asyncHandler(async (req: Request, res: Response) => success(res, { item: await svc.updateItem(uid(req), req.params.id, parse(pmItemSchema, req.body)) })));
+router.delete("/workspace/items/:id", pm, asyncHandler(async (req: Request, res: Response) => { await svc.deleteItem(uid(req), req.params.id); success(res, { removed: true }); }));
 
 // Participant: approve / decline / revoke a Plan Manager's requested access
 router.get("/my-cases", asyncHandler(async (req: Request, res: Response) => success(res, { cases: await svc.listMyPmCases(uid(req)) })));

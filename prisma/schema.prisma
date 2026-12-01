@@ -493,6 +493,9 @@ model ParticipantProfile {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  supportNeedsSummary      String? // managed participant: free-text support needs
+  communicationPreferences String? // managed participant: communication and support preferences
+  supportGoal              String? // managed participant: participant goal
 }
 
 model WorkerProfile {
@@ -727,6 +730,7 @@ model SavedProfessional {
   forParticipant       User?    @relation("SavedProfessionalForParticipant", fields: [forParticipantUserId], references: [id], onDelete: SetNull)
   createdAt            DateTime @default(now())
 
+  tags                 String[] @default([]) // private support or region tags
   @@unique([ownerUserId, professionalUserId, listType, forParticipantUserId])
   @@index([ownerUserId])
 }
@@ -873,6 +877,8 @@ model ProviderProfile {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  smsShiftOptIn   Boolean   @default(false) // receive shift-specific SMS
+  smsShiftOptInAt DateTime?
 }
 
 model CoordinatorProfile {
@@ -1188,6 +1194,11 @@ enum AvailabilityListingType {
   FORTNIGHTLY
   ONGOING
   BACKUP
+  SPECIFIC_DATE
+  WEEKLY
+  WEEKEND
+  OVERNIGHT
+  TEMPORARY_COVER
 }
 
 enum AvailabilityListingVisibility {
@@ -1219,6 +1230,12 @@ model AvailabilityListing {
   rate           Decimal?                      @db.Decimal(8, 2)
   visibility     AvailabilityListingVisibility @default(ALL)
   expiresAt      DateTime?
+  // Support Worker demo "Create schedule". audience narrows who sees a listing shared with eligible users.
+  days           String?
+  timeBlock      String?
+  audience       String? // PARTICIPANTS | COORDINATORS | PROVIDERS; null = all eligible users
+  expiryMode     String? // UNTIL_PAUSED | PAUSE_WHEN_BOOKED | SELECTED_DATE
+  rateDisplay    String? // SAVED | DISCUSS | RANGE
   status         AvailabilityListingStatus     @default(ACTIVE)
   createdAt      DateTime                      @default(now())
   updatedAt      DateTime                      @updatedAt
@@ -1820,6 +1837,7 @@ model PmCase {
   createdAt            DateTime  @default(now())
   updatedAt            DateTime  @updatedAt
   authorityReviewAt    DateTime?
+  details              Json      @default("{}") // case fields from the Plan Manager demo; hidden until approved
 
   @@unique([planManagerUserId, participantUserId])
   @@index([participantUserId])
@@ -2655,4 +2673,84 @@ model WorkerCheckConfig {
   specialist    Boolean  @default(false)
   qualification Boolean  @default(false)
   updatedAt     DateTime @updatedAt
+}
+
+// Participant demo "Add a support person": a permission record kept by the participant.
+// It is not linked to an account and grants nobody access.
+model ParticipantSupportPerson {
+  id                String    @id @default(uuid())
+  participantUserId String
+  name              String
+  role              String // SUPPORT_COORDINATOR | PLAN_MANAGER | AUTHORISED_REPRESENTATIVE | FAMILY_OTHER
+  permissions       String[]  @default([])
+  status            String    @default("ACTIVE") // ACTIVE | WITHDRAWN
+  withdrawnAt       DateTime?
+  createdAt         DateTime  @default(now())
+
+  @@index([participantUserId])
+}
+
+// Organisation & team (Coordinator and Plan Manager demos): colleague invitation records and the
+// cases assigned to them. A record does not give the colleague sign-in access.
+model OrgTeamMember {
+  id              String   @id @default(uuid())
+  ownerUserId     String
+  ownerRole       UserRole
+  name            String?
+  email           String
+  memberRole      String // COORDINATOR | CASE_OFFICER | ADMINISTRATOR | READ_ONLY
+  assignedCaseIds String[] @default([]) // participant user ids from the owner's own cases
+  status          String   @default("INVITED") // INVITED | DEACTIVATED
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([ownerUserId, ownerRole, email])
+}
+
+// Shift Blast history. Sending is simulated: no SMS leaves the platform.
+model ShiftBlast {
+  id               String   @id @default(uuid())
+  senderUserId     String
+  senderRole       UserRole
+  jobId            String
+  recipientType    String // BOTH | WORKERS | PROVIDERS
+  radiusKm         Int
+  availableNowOnly Boolean  @default(false)
+  recipientUserIds String[] @default([])
+  messageText      String
+  status           String   @default("SIMULATED")
+  createdAt        DateTime @default(now())
+
+  @@index([senderUserId, createdAt])
+  @@index([jobId])
+}
+
+// Plan Manager's private record for a referral: owner, follow-up date and notes. Never sent to the
+// participant or the professional.
+model PmReferralRecord {
+  id                String    @id @default(uuid())
+  jobId             String    @unique
+  planManagerUserId String
+  ownerTeamMemberId String? // null = the Plan Manager account itself
+  followUpAt        DateTime?
+  notes             Json      @default("[]") // [{ id, text, at }]
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([planManagerUserId, followUpAt])
+}
+
+// "Documents & templates": message templates, checklists, notes and organisation document records
+// (file name and type only).
+model PmWorkspaceItem {
+  id                String   @id @default(uuid())
+  planManagerUserId String
+  kind              String // MESSAGE_TEMPLATE | CHECKLIST | ADMIN_NOTE | DOCUMENT_RECORD
+  name              String
+  body              String?
+  recordType        String? // DOCUMENT_RECORD: ORGANISATION_EVIDENCE | ADMIN_TEMPLATE | OTHER
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([planManagerUserId, kind])
 }

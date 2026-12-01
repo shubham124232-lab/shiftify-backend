@@ -12,7 +12,9 @@ import { authorityLapsed } from "../../lib/authority";
 
 const db = prisma;
 
-const FILE_CATEGORIES = ["Plan or goals", "Service agreement", "Consent", "Risk or safety", "Correspondence", "Report", "Other"] as const;
+const FILE_CATEGORIES = ["Consent / authority", "Support instructions", "Behaviour support plan", "Other"] as const;
+// Still accepted from older clients; existing records keep the category they were saved with.
+const EARLIER_FILE_CATEGORIES = ["Plan or goals", "Service agreement", "Consent", "Risk or safety", "Correspondence", "Report"];
 
 async function assertCaseAccess(coordinatorUserId: string, participantUserId: string) {
   const participant = await prisma.user.findUnique({ where: { id: participantUserId }, select: { parentUserId: true } });
@@ -67,7 +69,7 @@ export async function addFile(coordinatorUserId: string, participantUserId: stri
   await assertCaseAccess(coordinatorUserId, participantUserId);
   const fileName = typeof input.fileName === "string" ? input.fileName.trim() : "";
   if (!fileName || fileName.length > 200) throw new BadRequestError("Enter the file name (up to 200 characters).");
-  const category = typeof input.category === "string" && (FILE_CATEGORIES as readonly string[]).includes(input.category) ? input.category : "Other";
+  const category = typeof input.category === "string" && [...FILE_CATEGORIES, ...EARLIER_FILE_CATEGORIES].includes(input.category) ? input.category : "Other";
   const note = typeof input.note === "string" ? input.note.trim().slice(0, 1000) : "";
   const row = await getOrCreate(coordinatorUserId, participantUserId);
   const files = [{ id: randomUUID(), fileName, category, note: note || null, addedByName: await authorName(coordinatorUserId), createdAt: new Date().toISOString() }, ...((row.files as Prisma.InputJsonValue[] | null) ?? [])].slice(0, 500);

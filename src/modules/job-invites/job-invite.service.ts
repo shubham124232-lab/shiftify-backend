@@ -3,6 +3,7 @@ import { prisma } from "../../lib/prisma";
 import { NotFoundError, ForbiddenError, ConflictError, BadRequestError } from "../../lib/errors";
 import { notify } from "../../lib/notify";
 import { computeApplicationScore } from "../jobs/job-scoring";
+import { assertNotDoNotInvite } from "../saved-professionals/saved-professional.service";
 import { getCapacitySummary } from "../provider-org/provider-org.service";
 import { hasActiveAddOn } from "../subscriptions/subscription.service";
 import type { UserRole } from "@prisma/client";
@@ -51,6 +52,7 @@ export async function createInvite(
   if (!invited || !invited.roles.some((r) => ["SUPPORT_WORKER", "PROVIDER"].includes(r.role))) {
     throw new NotFoundError("That user isn't a support worker or provider");
   }
+  await assertNotDoNotInvite(invitedByUserId, invited.id, job.forParticipantUserId);
 
   // SC feature guide (27 Oct 2026): a Coordinator's Direct Invite needs active Pro + Growth; no per-invitation fee.
   if (activeRole === "COORDINATOR" && !(await hasActiveAddOn(invitedByUserId, "COORDINATOR", "COORDINATOR_GROWTH"))) {
