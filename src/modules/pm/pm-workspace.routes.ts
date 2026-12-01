@@ -41,6 +41,8 @@ router.patch("/referrals/:jobId/close", pm, asyncHandler(async (req: Request, re
 router.get("/referrals/:jobId/record", pm, asyncHandler(async (req: Request, res: Response) => success(res, { record: await svc.getReferralRecord(uid(req), req.params.jobId) })));
 router.put("/referrals/:jobId/record", pm, asyncHandler(async (req: Request, res: Response) => success(res, { record: await svc.saveReferralRecord(uid(req), req.params.jobId, parse(referralRecordSchema, req.body)) })));
 router.post("/referrals/:jobId/record/notes", pm, asyncHandler(async (req: Request, res: Response) => success(res, { record: await svc.addReferralNote(uid(req), req.params.jobId, parse(referralNoteSchema, req.body).text) })));
+router.get("/workspace/shared-requests", pm, asyncHandler(async (req: Request, res: Response) => success(res, { requests: await svc.listSharedRequests(uid(req)) })));
+router.post("/workspace/shared-requests/:jobId/suggest", pm, asyncHandler(async (req: Request, res: Response) => success(res, await svc.suggestProfessional(uid(req), req.params.jobId, String(body(req).professionalUserId ?? ""), String(body(req).message ?? "")))));
 router.get("/workspace/follow-ups", pm, asyncHandler(async (req: Request, res: Response) => success(res, { followUps: await svc.listFollowUps(uid(req)) })));
 
 // Reports, documents and templates

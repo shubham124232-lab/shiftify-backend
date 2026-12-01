@@ -734,6 +734,8 @@ model SavedProfessional {
   createdAt            DateTime @default(now())
 
   tags                 String[] @default([]) // private support or region tags
+  // Plan Manager demo "Active in preferred network": an inactive entry stays saved but is not offered for preferred-network sourcing.
+  networkActive        Boolean  @default(true)
   @@unique([ownerUserId, professionalUserId, listType, forParticipantUserId])
   @@index([ownerUserId])
 }

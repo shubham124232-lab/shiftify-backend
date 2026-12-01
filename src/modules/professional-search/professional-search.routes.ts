@@ -10,7 +10,7 @@ const router = Router();
 // connecting and full profiles stay Coordinator-only.
 router.use(requireAuth);
 
-router.get ("/",         requireRole("COORDINATOR", "PARTICIPANT"), asyncHandler(ctrl.search));
+router.get ("/",         requireRole("COORDINATOR", "PARTICIPANT", "PLAN_MANAGER"), asyncHandler(ctrl.search));
 router.post("/connect",  requireRole("COORDINATOR"), asyncHandler(ctrl.connect));
 router.get ("/:userId",  requireRole("COORDINATOR"), asyncHandler(ctrl.getProfile));
 

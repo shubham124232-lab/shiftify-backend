@@ -653,6 +653,50 @@ export async function addReferralNote(pmUserId: string, jobId: string, note: str
 }
 
 /** Follow-up dates for the Follow-up Calendar. */
+// ─── Plan Manager demo "Shared requests" ──────────────────────────────────────
+// Open requests posted by someone else for a participant whose case has approved, current Plan Manager access.
+// Only the shared summary is returned: no address, no participant identity beyond the case's preferred name.
+
+async function sharedParticipantIds(pmUserId: string) {
+  const cases: CaseRow[] = await db.pmCase.findMany({ where: { planManagerUserId: pmUserId, permissionStatus: "APPROVED", archivedAt: null } });
+  return cases.filter((c) => !authorityLapsed(c) && cleanPerms(c.approvedPermissions).includes("VIEW")).map((c) => c.participantUserId);
+}
+
+export async function listSharedRequests(pmUserId: string) {
+  const ids = await sharedParticipantIds(pmUserId);
+  if (!ids.length) return [];
+  const jobs = await prisma.supportRequest.findMany({
+    where: { forParticipantUserId: { in: ids }, postedByUserId: { not: pmUserId }, status: "OPEN", scheduledStartAt: { gt: new Date() } },
+    orderBy: { scheduledStartAt: "asc" },
+    take: 100,
+    select: {
+      id: true, title: true, urgency: true, category: true, suburb: true, scheduledStartAt: true, description: true, fundingType: true,
+      postedByUserId: true, forParticipantUserId: true, postedBy: { select: { roles: { select: { role: true } } } },
+    },
+  });
+  return jobs.map(({ postedBy, postedByUserId, forParticipantUserId, ...j }) => ({
+    ...j,
+    poster: postedByUserId === forParticipantUserId ? "Participant"
+      : postedBy.roles.some((r) => r.role === "COORDINATOR") ? "Support Coordinator"
+      : postedBy.roles.some((r) => r.role === "PROVIDER") ? "Provider" : "Participant",
+  }));
+}
+
+/** "Suggest professional to request owner": sends the poster a profile suggestion. Links no case, shares no private details. */
+export async function suggestProfessional(pmUserId: string, jobId: string, professionalUserId: string, message: string) {
+  await requireBasic(pmUserId);
+  const ids = await sharedParticipantIds(pmUserId);
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { id: true, title: true, status: true, postedByUserId: true, forParticipantUserId: true } });
+  if (!job || job.status !== "OPEN" || job.postedByUserId === pmUserId || !ids.includes(job.forParticipantUserId)) throw new NotFoundError("That shared request isn't available.");
+  const pro = await prisma.user.findUnique({ where: { id: professionalUserId }, select: { id: true, name: true, status: true, roles: { select: { role: true } } } });
+  if (!pro || pro.status !== "ACTIVE" || !pro.roles.some((r) => r.role === "PROVIDER" || r.role === "SUPPORT_WORKER")) throw new BadRequestError("Choose a provider or support worker.");
+  const text = (message ?? "").trim().slice(0, 1000);
+  if (!text) throw new BadRequestError("Write a message to the request owner.");
+  await notify.sendPushNotification(job.postedByUserId, "A Plan Manager suggested a professional",
+    `${pro.name} may suit "${job.title}". ${text}`, { jobId, professionalUserId }, "NEW_MESSAGE");
+  return { suggested: true };
+}
+
 export async function listFollowUps(pmUserId: string) {
   const records = await db.pmReferralRecord.findMany({ where: { planManagerUserId: pmUserId, followUpAt: { not: null } }, orderBy: { followUpAt: "asc" }, take: 200 });
   const jobs = await prisma.supportRequest.findMany({ where: { id: { in: records.map((r) => r.jobId) }, postedByUserId: pmUserId }, select: { id: true, title: true } });
