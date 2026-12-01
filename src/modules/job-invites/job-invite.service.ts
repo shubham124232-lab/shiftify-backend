@@ -5,7 +5,7 @@ import { notify } from "../../lib/notify";
 import { computeApplicationScore } from "../jobs/job-scoring";
 import { assertNotDoNotInvite } from "../saved-professionals/saved-professional.service";
 import { getCapacitySummary } from "../provider-org/provider-org.service";
-import { hasActiveAddOn } from "../subscriptions/subscription.service";
+import { hasActiveAddOn, subscriptionGated } from "../subscriptions/subscription.service";
 import type { UserRole } from "@prisma/client";
 import type { CreateJobInviteInput, RespondJobInviteInput } from "../../validators/job-invite.schema";
 
@@ -31,8 +31,8 @@ export async function createInvite(
 ) {
   // SW doc Window 19 — participants can send direct invitations too, not just
   // Coordinators/Providers; a participant's invite is free, same as a Coordinator's.
-  if (!["PARTICIPANT", "COORDINATOR", "PROVIDER"].includes(activeRole)) {
-    throw new ForbiddenError("Only participants, coordinators and providers can invite someone to a job");
+  if (!["PARTICIPANT", "COORDINATOR", "PROVIDER", "PLAN_MANAGER"].includes(activeRole)) {
+    throw new ForbiddenError("Only participants, coordinators, providers and plan managers can invite someone to a job");
   }
 
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
@@ -53,6 +53,13 @@ export async function createInvite(
     throw new NotFoundError("That user isn't a support worker or provider");
   }
   await assertNotDoNotInvite(invitedByUserId, invited.id, job.forParticipantUserId);
+
+  // Plan Manager demo "Invite professional": needs active Basic and the participant's sourcing permission. No fee.
+  if (activeRole === "PLAN_MANAGER") {
+    if (!(await subscriptionGated(invitedByUserId, "PLAN_MANAGER"))) throw new ForbiddenError("Activate Basic to invite professionals. Existing cases and records stay available.");
+    const { requirePmPermission } = await import("../pm/pm-workspace.service");
+    await requirePmPermission(invitedByUserId, job.forParticipantUserId, "SOURCE");
+  }
 
   // SC feature guide (27 Oct 2026): a Coordinator's Direct Invite needs active Pro + Growth; no per-invitation fee.
   if (activeRole === "COORDINATOR" && !(await hasActiveAddOn(invitedByUserId, "COORDINATOR", "COORDINATOR_GROWTH"))) {

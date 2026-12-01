@@ -544,7 +544,7 @@ export async function listWorkspaceReferrals(pmUserId: string) {
     take: 200,
     select: {
       id: true, title: true, status: true, urgency: true, category: true, suburb: true, state: true, scheduledStartAt: true,
-      visibilityTarget: true, createdAt: true, isRecurring: true, applicationDeadlineAt: true, forParticipantUserId: true,
+      visibilityTarget: true, createdAt: true, isRecurring: true, applicationDeadlineAt: true, forParticipantUserId: true, closedReasonCategory: true,
       forParticipant: { select: { name: true } },
       applications: { select: { id: true, status: true, applicationData: true } },
     },
