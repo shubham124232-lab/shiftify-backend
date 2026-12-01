@@ -183,13 +183,15 @@ const REFERRAL_SELECT = {
 /** Plan Manager demo "Edit" / "Continue draft": the referral wizard saves over its own draft, or over a live referral
  *  that has no selected professional yet. A draft saved without asDraft is published (same checks as posting). */
 export async function updateReferral(planManagerUserId: string, activeRole: UserRole, jobId: string, input: PostReferralInput) {
-  const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { postedByUserId: true, status: true, selectedApplicantUserId: true, forParticipantUserId: true } });
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { postedByUserId: true, status: true, selectedApplicantUserId: true, forParticipantUserId: true, visibilityTarget: true } });
   if (!job || job.postedByUserId !== planManagerUserId) throw new NotFoundError("Referral not found");
   const live = job.status === "OPEN" && !job.selectedApplicantUserId;
   if (job.status !== "DRAFT" && !live) throw new BadRequestError("Only a draft, or a live referral with no selected professional, can be edited.");
   if (live && input.asDraft) throw new BadRequestError("A live referral can't go back to a draft. Save your changes instead.");
   if (live && input.participantUserId !== job.forParticipantUserId) throw new BadRequestError("The participant of a live referral can't be changed.");
   const data = await referralData(planManagerUserId, activeRole, input);
+  // Saving an edit never resumes a paused referral: the pause marker stays on the visibility value.
+  if (job.visibilityTarget?.startsWith("PAUSED:")) data.visibilityTarget = `PAUSED:${data.visibilityTarget}`;
   return prisma.supportRequest.update({ where: { id: jobId }, data, select: REFERRAL_SELECT });
 }
 
@@ -248,8 +250,8 @@ async function referralData(planManagerUserId: string, activeRole: UserRole, inp
       postcode:             input.postcode?.trim() || null,
       applicationDeadlineAt: deadline && !isNaN(deadline.getTime()) ? deadline : null,
       isRecurring:          !!input.isRecurring,
-      recurrencePattern:    input.isRecurring ? ({ days: input.recurrenceDays ?? [], endDate: input.recurrenceEnd ?? null } as Prisma.InputJsonValue) : undefined,
-      selectedTasks:        input.tasks?.length ? (input.tasks as Prisma.InputJsonValue) : undefined,
+      recurrencePattern:    input.isRecurring ? ({ days: input.recurrenceDays ?? [], endDate: input.recurrenceEnd ?? null } as Prisma.InputJsonValue) : Prisma.DbNull,
+      selectedTasks:        input.tasks?.length ? (input.tasks as Prisma.InputJsonValue) : Prisma.DbNull,
       workerPreferences:    ({ ...(input.requirements ?? {}), supportType: input.supportType ?? null, discovery: !!input.discovery } as Prisma.InputJsonValue),
       internalNote:         input.adminNote?.trim() || null,
   };

@@ -676,6 +676,7 @@ export async function listSharedRequests(pmUserId: string) {
   });
   return jobs.map(({ postedBy, postedByUserId, forParticipantUserId, ...j }) => ({
     ...j,
+    participantId: forParticipantUserId,
     poster: postedByUserId === forParticipantUserId ? "Participant"
       : postedBy.roles.some((r) => r.role === "COORDINATOR") ? "Support Coordinator"
       : postedBy.roles.some((r) => r.role === "PROVIDER") ? "Provider" : "Participant",
@@ -699,9 +700,9 @@ export async function suggestProfessional(pmUserId: string, jobId: string, profe
 
 export async function listFollowUps(pmUserId: string) {
   const records = await db.pmReferralRecord.findMany({ where: { planManagerUserId: pmUserId, followUpAt: { not: null } }, orderBy: { followUpAt: "asc" }, take: 200 });
-  const jobs = await prisma.supportRequest.findMany({ where: { id: { in: records.map((r) => r.jobId) }, postedByUserId: pmUserId }, select: { id: true, title: true } });
-  const titles = new Map(jobs.map((j) => [j.id, j.title]));
-  return records.filter((r) => titles.has(r.jobId)).map((r) => ({ jobId: r.jobId, title: titles.get(r.jobId)!, followUpAt: r.followUpAt }));
+  const jobs = await prisma.supportRequest.findMany({ where: { id: { in: records.map((r) => r.jobId) }, postedByUserId: pmUserId }, select: { id: true, title: true, forParticipantUserId: true } });
+  const byId = new Map(jobs.map((j) => [j.id, j]));
+  return records.filter((r) => byId.has(r.jobId)).map((r) => ({ jobId: r.jobId, title: byId.get(r.jobId)!.title, participantId: byId.get(r.jobId)!.forParticipantUserId, followUpAt: r.followUpAt }));
 }
 
 // ─── Reports ──────────────────────────────────────────────────────────────────
@@ -723,7 +724,7 @@ export async function getReport(pmUserId: string) {
       const own = rows.filter((r) => r.forParticipantUserId === participantId);
       return { participantId, name, openReferrals: count(own, "Live"), gaps: count(own, "Gap reopened") };
     }),
-    rows: rows.map((r) => ({ title: r.title, participant: visible.get(r.forParticipantUserId)!, service: r.category, status: r.display, area: r.suburb })),
+    rows: rows.map((r) => ({ participantId: r.forParticipantUserId, title: r.title, participant: visible.get(r.forParticipantUserId)!, service: r.category, status: r.display, area: r.suburb })),
   };
 }
 
