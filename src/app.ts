@@ -42,6 +42,7 @@ import publicHomeRoutes            from "./modules/public-home/public-home.route
 import workerCheckRoutes           from "./modules/worker-checks/worker-checks.routes";
 import coordinatorCaseRoutes       from "./modules/coordinator-cases/coordinator-case.routes";
 import providerCaseRoutes          from "./modules/provider-cases/provider-case.routes";
+import providerDraftRoutes         from "./modules/provider-drafts/provider-draft.routes";
 import { errorMiddleware } from "./middleware/error.middleware";
 import { requireAuth }    from "./middleware/auth.middleware";
 import { asyncHandler }   from "./utils/async-handler";
@@ -134,6 +135,7 @@ app.use("/public-profiles",          publicProfileRoutes);
 app.use("/worker-checks",            workerCheckRoutes);
 app.use("/coordinator-cases",        coordinatorCaseRoutes);
 app.use("/provider-cases",           providerCaseRoutes);
+app.use("/provider-drafts",          providerDraftRoutes);
 
 // ── 404 ─────────────────────────────────────────────────────────────────────
 app.use((_req, res) => {

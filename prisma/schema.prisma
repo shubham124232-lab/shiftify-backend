@@ -2316,6 +2316,18 @@ model ProviderCase {
   @@index([providerUserId, status])
 }
 
+model ProviderFormDraft {
+  id             String   @id @default(uuid())
+  providerUserId String
+  kind           String   // BRANCH | ADMINISTRATOR | SERVICE_LINE
+  refId          String   @default("new")
+  data           Json
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([providerUserId, kind, refId])
+}
+
 model ProviderAdministrator {
   id             String           @id @default(uuid())
   providerUserId String
