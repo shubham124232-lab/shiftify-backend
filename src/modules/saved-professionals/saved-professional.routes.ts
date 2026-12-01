@@ -9,6 +9,7 @@ router.use(requireAuth);
 
 router.post  ("/",                        asyncHandler(ctrl.saveProfessional));
 router.get   ("/",                        asyncHandler(ctrl.listSavedProfessionals));
+router.patch ("/:id",                     asyncHandler(ctrl.updateSavedProfessional));
 router.delete("/:professionalUserId",     asyncHandler(ctrl.removeSavedProfessional));
 
 export default router;

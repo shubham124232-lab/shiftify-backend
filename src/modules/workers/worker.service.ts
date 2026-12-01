@@ -5,6 +5,7 @@ import { cancellationRate } from "../jobs/job-scoring";
 import { hasActiveAddOn } from "../subscriptions/subscription.service";
 import type { UserRole } from "@prisma/client";
 import { workerAudienceWhere, toFirstNameInitial, maskLocation } from "./worker-visibility";
+import { visibleWorkerIds, workerCheckGatesOn } from "../worker-checks/worker-checks.service";
 
 // Coordinator needs the Growth add-on to browse the support worker list
 // (Pricing V2 §3.6). Provider is not gated — worker browsing is included in
@@ -46,6 +47,11 @@ export async function browseAvailableWorkers(
     where.isAvailableNow = true;
     // A switch left on past its own expiry no longer counts as available.
     where.OR = [{ availableNowUntil: null }, { availableNowUntil: { gt: new Date() } }];
+  }
+  // Worker Checks: workers who aren't ready are hidden from discovery. Resolved before paging so totals stay right.
+  if (workerCheckGatesOn()) {
+    const matching = await prisma.workerProfile.findMany({ where, select: { userId: true } });
+    where.userId = { in: await visibleWorkerIds(matching.map((w) => w.userId)) };
   }
 
   const [workers, total] = await Promise.all([

@@ -8,12 +8,14 @@ import {
 } from "../../lib/errors";
 import { subscriptionGated } from "../subscriptions/subscription.service";
 import { requirePmPermission } from "./pm-workspace.service";
-import type { UserRole, JobCategory, JobUrgency, FundingType } from "@prisma/client";
+import { createInvite } from "../job-invites/job-invite.service";
+import type { UserRole, JobCategory, JobUrgency, FundingType, JobStatus } from "@prisma/client";
 import { Prisma } from "@prisma/client";
 import type {
   CreatePmConnectionInput,
   RespondPmConnectionInput,
 } from "../../validators/pm.schema";
+import { SCHEDULE_TBC_START, SCHEDULE_TBC_END } from "../../lib/schedule";
 
 // ─── Request a PM connection ──────────────────────────────────────────────────
 
@@ -159,6 +161,8 @@ export interface PostReferralInput {
   adminNote?:         string;
   declarations?:      boolean;
   asDraft?:           boolean;
+  scheduleTbc?:       boolean;
+  sharePhone?:        boolean;
 }
 
 // Scheduled urgency bands from the start time (never changed by any paid feature).
@@ -172,6 +176,69 @@ export async function postReferral(
   activeRole: UserRole,
   input: PostReferralInput,
 ) {
+  const data = await referralData(planManagerUserId, activeRole, input);
+  const job = await prisma.supportRequest.create({ data: { postedByUserId: planManagerUserId, ...data }, select: REFERRAL_SELECT });
+  if (input.visibility === "PREFERRED_NETWORK" && !input.asDraft) await inviteNetwork(planManagerUserId, activeRole, job.id);
+  return job;
+}
+
+// Plan Manager demo visibility "Preferred network only" and "Invited professionals only": the referral stays off every
+// board (INVITE_ONLY) and only invited professionals can respond. The chosen option is kept in workerPreferences.reach.
+const INVITE_REACH = ["PREFERRED_NETWORK", "INVITED_ONLY"];
+
+async function preferredNetworkIds(planManagerUserId: string): Promise<string[]> {
+  const rows = await prisma.savedProfessional.findMany({
+    where: { ownerUserId: planManagerUserId, listType: "GENERAL", networkActive: true, professional: { roles: { some: { role: { in: ["SUPPORT_WORKER", "PROVIDER"] } } } } },
+    select: { professionalUserId: true },
+  });
+  return [...new Set(rows.map((r) => r.professionalUserId))];
+}
+
+/** Invites the active preferred network. People already invited (any status) are left as they are. */
+async function inviteNetwork(planManagerUserId: string, activeRole: UserRole, jobId: string) {
+  const invited = new Set((await prisma.jobInvite.findMany({ where: { jobId }, select: { invitedUserId: true } })).map((i) => i.invitedUserId));
+  for (const invitedUserId of await preferredNetworkIds(planManagerUserId)) {
+    if (invited.has(invitedUserId)) continue;
+    // One professional who can't be invited (for example "do not invite") must not stop the others or the publish.
+    await createInvite(jobId, planManagerUserId, activeRole, { invitedUserId }).catch((e) => console.error("Preferred network invite failed", jobId, invitedUserId, e));
+  }
+}
+
+/** Invites the current preferred network into the Plan Manager's live "Preferred network only" referrals (or just one of
+ *  them): used when someone joins the network and when a paused referral is resumed. */
+export async function syncNetworkInvites(planManagerUserId: string, jobId?: string) {
+  const jobs = await prisma.supportRequest.findMany({
+    where: { postedByUserId: planManagerUserId, status: "OPEN", selectedApplicantUserId: null, ...(jobId ? { id: jobId } : {}) },
+    select: { id: true, visibilityTarget: true, workerPreferences: true },
+  });
+  for (const job of jobs) {
+    if ((job.workerPreferences as { reach?: string } | null)?.reach !== "PREFERRED_NETWORK" || job.visibilityTarget?.startsWith("PAUSED:")) continue;
+    await inviteNetwork(planManagerUserId, "PLAN_MANAGER", job.id);
+  }
+}
+
+const REFERRAL_SELECT = {
+  id: true, status: true, title: true, category: true, urgency: true, suburb: true, state: true, scheduledStartAt: true, scheduledEndAt: true, createdAt: true,
+} as const;
+
+/** Plan Manager demo "Edit" / "Continue draft": the referral wizard saves over its own draft, or over a live referral
+ *  that has no selected professional yet. A draft saved without asDraft is published (same checks as posting). */
+export async function updateReferral(planManagerUserId: string, activeRole: UserRole, jobId: string, input: PostReferralInput) {
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { postedByUserId: true, status: true, selectedApplicantUserId: true, forParticipantUserId: true, visibilityTarget: true } });
+  if (!job || job.postedByUserId !== planManagerUserId) throw new NotFoundError("Referral not found");
+  const live = job.status === "OPEN" && !job.selectedApplicantUserId;
+  if (job.status !== "DRAFT" && !live) throw new BadRequestError("Only a draft, or a live referral with no selected professional, can be edited.");
+  if (live && input.asDraft) throw new BadRequestError("A live referral can't go back to a draft. Save your changes instead.");
+  if (live && input.participantUserId !== job.forParticipantUserId) throw new BadRequestError("The participant of a live referral can't be changed.");
+  const data = await referralData(planManagerUserId, activeRole, input);
+  // Saving an edit never resumes a paused referral: the pause marker stays on the visibility value.
+  if (job.visibilityTarget?.startsWith("PAUSED:")) data.visibilityTarget = `PAUSED:${data.visibilityTarget}`;
+  const saved = await prisma.supportRequest.update({ where: { id: jobId }, data, select: REFERRAL_SELECT });
+  if (input.visibility === "PREFERRED_NETWORK" && !input.asDraft && !job.visibilityTarget?.startsWith("PAUSED:")) await inviteNetwork(planManagerUserId, activeRole, jobId);
+  return saved;
+}
+
+async function referralData(planManagerUserId: string, activeRole: UserRole, input: PostReferralInput) {
   if (activeRole !== "PLAN_MANAGER") {
     throw new ForbiddenError("Only plan managers can post referrals");
   }
@@ -188,8 +255,10 @@ export async function postReferral(
     throw new BadRequestError("Participant is not linked to this plan manager");
   }
   const asDraft = !!input.asDraft;
-  const start = new Date(input.scheduledStartAt);
-  const end = new Date(input.scheduledEndAt);
+  // "Schedule to be agreed": no start or end yet, so the response deadline is the only date that has to hold.
+  const tbc = !!input.scheduleTbc;
+  const start = tbc ? SCHEDULE_TBC_START : new Date(input.scheduledStartAt);
+  const end = tbc ? SCHEDULE_TBC_END : new Date(input.scheduledEndAt);
   if (isNaN(start.getTime()) || isNaN(end.getTime()) || end <= start) throw new BadRequestError("Choose a valid start and a later end.");
   const deadline = input.responseDeadline ? new Date(input.responseDeadline) : null;
   if (!asDraft) {
@@ -200,52 +269,44 @@ export async function postReferral(
     await requirePmPermission(planManagerUserId, input.participantUserId, "SOURCE");
     if (start <= new Date()) throw new BadRequestError("The start time must be in the future.");
     if (!deadline || isNaN(deadline.getTime()) || deadline <= new Date() || deadline >= start) throw new BadRequestError("Set a future response deadline before the start time.");
-    if (input.isRecurring && input.recurrenceEnd && new Date(input.recurrenceEnd) <= start) throw new BadRequestError("The recurrence end date must be after the first start.");
+    if (input.isRecurring && input.recurrenceEnd && new Date(input.recurrenceEnd) <= (tbc ? deadline : start)) {
+      throw new BadRequestError(tbc ? "The recurrence end date must be after the response deadline." : "The recurrence end date must be after the first start.");
+    }
     if (input.isRecurring && !input.recurrenceEnd) throw new BadRequestError("Add an end date for the recurring referral.");
     const req = input.requirements ?? {};
     if (req.ageGroup === "CHILD" && !req.childScreening) throw new BadRequestError("Working with children screening is required for a child participant.");
     if (!input.visibility) throw new BadRequestError("Choose who can see this referral.");
     if (!input.declarations) throw new BadRequestError("Confirm the sharing declarations before publishing.");
+    if (input.visibility === "PREFERRED_NETWORK" && !(await preferredNetworkIds(planManagerUserId)).length) {
+      throw new BadRequestError("Add an active professional to your preferred network first, or choose another visibility option.");
+    }
   }
-  const visibility = ["ALL", "PROVIDERS_ONLY", "WORKERS_ONLY", "VERIFIED"].includes(input.visibility ?? "") ? input.visibility! : "ALL";
+  const reach = INVITE_REACH.includes(input.visibility ?? "") ? input.visibility! : null;
+  const visibility = reach ? "INVITE_ONLY" : ["ALL", "PROVIDERS_ONLY", "WORKERS_ONLY", "VERIFIED"].includes(input.visibility ?? "") ? input.visibility! : "ALL";
 
-  return prisma.supportRequest.create({
-    data: {
-      postedByUserId:       planManagerUserId,
+  return {
       forParticipantUserId: input.participantUserId,
       title:                input.title,
       description:          input.description,
       category:             input.category as JobCategory,
-      urgency:              bandFor(start),
-      status:               asDraft ? "DRAFT" : "OPEN",
+      urgency:              bandFor(start), // an undecided schedule is never an immediate-start band
+      status:               (asDraft ? "DRAFT" : "OPEN") as JobStatus,
       suburb:               input.suburb,
       state:                input.state,
-      scheduledStartAt:     new Date(input.scheduledStartAt),
-      scheduledEndAt:       new Date(input.scheduledEndAt),
+      scheduledStartAt:     start,
+      scheduledEndAt:       end,
       totalHours:           input.totalHours ?? null,
       fundingType:          input.fundingType ? (input.fundingType as FundingType) : null,
       visibilityTarget:     visibility,
       postcode:             input.postcode?.trim() || null,
       applicationDeadlineAt: deadline && !isNaN(deadline.getTime()) ? deadline : null,
       isRecurring:          !!input.isRecurring,
-      recurrencePattern:    input.isRecurring ? ({ days: input.recurrenceDays ?? [], endDate: input.recurrenceEnd ?? null } as Prisma.InputJsonValue) : undefined,
-      selectedTasks:        input.tasks?.length ? (input.tasks as Prisma.InputJsonValue) : undefined,
-      workerPreferences:    ({ ...(input.requirements ?? {}), supportType: input.supportType ?? null, discovery: !!input.discovery } as Prisma.InputJsonValue),
+      recurrencePattern:    input.isRecurring ? ({ days: input.recurrenceDays ?? [], endDate: input.recurrenceEnd ?? null } as Prisma.InputJsonValue) : Prisma.DbNull,
+      selectedTasks:        input.tasks?.length ? (input.tasks as Prisma.InputJsonValue) : Prisma.DbNull,
+      workerPreferences:    ({ ...(input.requirements ?? {}), supportType: input.supportType ?? null, discovery: !!input.discovery, reach } as Prisma.InputJsonValue),
       internalNote:         input.adminNote?.trim() || null,
-    },
-    select: {
-      id:               true,
-      status:           true,
-      title:            true,
-      category:         true,
-      urgency:          true,
-      suburb:           true,
-      state:            true,
-      scheduledStartAt: true,
-      scheduledEndAt:   true,
-      createdAt:        true,
-    },
-  });
+      contactPreferences:   ({ sharePhone: !!input.sharePhone } as Prisma.InputJsonValue),
+  };
 }
 // ─── Get budget statement for a linked participant ─────────────────────────────
 

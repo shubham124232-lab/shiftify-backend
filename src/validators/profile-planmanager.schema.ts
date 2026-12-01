@@ -111,6 +111,9 @@ const planManagerProfileBaseSchema = z.object({
   gstRegistered:                         z.boolean().optional(),
   // Step 16 -- Terms, Privacy & Platform Rules
   acceptingClients:                      z.boolean().optional(),
+  // Plan Manager demo "Organisation Profile".
+  languages:                             z.string().max(200).optional(),
+  publicIntroduction:                    z.string().max(2000).optional(),
   termsAccepted:                         z.boolean().optional(),
   privacyPolicyAccepted:                 z.boolean().optional(),
   ndisCodeAccepted:                      z.boolean().optional(),

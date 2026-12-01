@@ -1,6 +1,6 @@
 import { prisma } from "../../lib/prisma";
-import { NotFoundError, ConflictError } from "../../lib/errors";
-import type { CreateSavedProfessionalInput } from "../../validators/saved-professional.schema";
+import { NotFoundError, ConflictError, BadRequestError } from "../../lib/errors";
+import type { CreateSavedProfessionalInput, UpdateSavedProfessionalInput } from "../../validators/saved-professional.schema";
 
 // ─── Save a worker/provider profile (SC-SV01/02) ───────────────────────────────
 
@@ -30,6 +30,7 @@ export async function saveProfessional(ownerUserId: string, input: CreateSavedPr
       note: input.note,
       listType: input.listType,
       forParticipantUserId: input.forParticipantUserId,
+      tags: input.tags ?? [],
     },
     include: {
       professional: {
@@ -42,6 +43,36 @@ export async function saveProfessional(ownerUserId: string, input: CreateSavedPr
       },
     },
   });
+}
+
+// ─── Edit the private note and tags ────────────────────────────────────────────
+
+export async function updateSavedProfessional(ownerUserId: string, id: string, input: UpdateSavedProfessionalInput) {
+  const existing = await prisma.savedProfessional.findFirst({ where: { id, ownerUserId }, select: { id: true } });
+  if (!existing) throw new NotFoundError("Not saved");
+  return prisma.savedProfessional.update({ where: { id }, data: input });
+}
+
+// ─── "Do not invite" ───────────────────────────────────────────────────────────
+// A general entry applies to every request the owner posts; an entry saved for one
+// participant applies only to that participant's requests.
+
+export async function listDoNotInviteIds(ownerUserId: string, forParticipantUserId: string | null): Promise<Set<string>> {
+  const rows = await prisma.savedProfessional.findMany({
+    where: {
+      ownerUserId,
+      listType: "DO_NOT_INVITE",
+      OR: [{ forParticipantUserId: null }, ...(forParticipantUserId ? [{ forParticipantUserId }] : [])],
+    },
+    select: { professionalUserId: true },
+  });
+  return new Set(rows.map((r) => r.professionalUserId));
+}
+
+export async function assertNotDoNotInvite(ownerUserId: string, professionalUserId: string, forParticipantUserId: string | null) {
+  if ((await listDoNotInviteIds(ownerUserId, forParticipantUserId)).has(professionalUserId)) {
+    throw new BadRequestError("This professional is on your Do not invite list. Remove them from that list first.");
+  }
 }
 
 // ─── List saved professionals ──────────────────────────────────────────────────

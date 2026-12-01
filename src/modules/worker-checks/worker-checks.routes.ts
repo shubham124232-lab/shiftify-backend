@@ -5,23 +5,53 @@ import { requireAuth } from "../../middleware/auth.middleware";
 import { requireRole } from "../../middleware/role.middleware";
 import { UnauthorizedError } from "../../lib/errors";
 import { success } from "../../utils/response";
-import { listWorkerDocuments, getWorkerDocumentsForEngager } from "./worker-checks.service";
+import * as svc from "./worker-checks.service";
 
-// Engagers (Coordinators, Providers, Plan Managers) see which documents connected workers have submitted.
 const router = Router();
-router.use(requireAuth, requireRole("COORDINATOR", "PROVIDER", "PLAN_MANAGER", "PARTICIPANT"));
+router.use(requireAuth);
 
-router.get("/", asyncHandler(async (req: Request, res: Response) => {
+function userId(req: Request): string {
   if (!req.user) throw new UnauthorizedError();
-  success(res, { workers: await listWorkerDocuments(req.user.id) });
+  return req.user.id;
+}
+
+// ── Support Worker, "Documents & Checks" ─────────────────────────────────────
+// Declared before "/:workerId" so "me" is never read as a worker id.
+const worker = requireRole("SUPPORT_WORKER");
+
+router.get("/me", worker, asyncHandler(async (req: Request, res: Response) => {
+  success(res, await svc.getWorkerChecks(userId(req)));
 }));
 
-router.get("/:workerId", asyncHandler(async (req: Request, res: Response) => {
-  if (!req.user) throw new UnauthorizedError();
-  success(res, await getWorkerDocumentsForEngager(req.user.id, req.params.workerId));
+router.put("/me/requirements", worker, asyncHandler(async (req: Request, res: Response) => {
+  success(res, await svc.saveRequirements(userId(req), req.body ?? {}));
 }));
 
-// POST /:workerId/reviews (engagement suitability review) was removed on 2026-11-30 with the checking
-// features. The EngagementReview table and recordEngagementReview() are kept.
+router.post("/me/checks/:checkId/submit", worker, asyncHandler(async (req: Request, res: Response) => {
+  success(res, await svc.submitCheck(userId(req), req.params.checkId, req.body ?? {}));
+}));
+
+router.post("/me/review-request", worker, asyncHandler(async (req: Request, res: Response) => {
+  success(res, await svc.requestCheckReview(userId(req), req.body ?? {}));
+}));
+
+// ── Engagers, "Worker Checks" ────────────────────────────────────────────────
+const viewer = requireRole("COORDINATOR", "PROVIDER", "PLAN_MANAGER", "PARTICIPANT");
+// The Plan Manager view is read-only: a referral role gives no authority to engage a worker.
+const engager = requireRole("COORDINATOR", "PROVIDER", "PARTICIPANT");
+
+router.get("/", viewer, asyncHandler(async (req: Request, res: Response) => {
+  success(res, { workers: await svc.listWorkerDocuments(userId(req)) });
+}));
+
+router.get("/:workerId", viewer, asyncHandler(async (req: Request, res: Response) => {
+  success(res, await svc.getWorkerDocumentsForEngager(userId(req), req.params.workerId));
+}));
+
+router.post("/:workerId/reviews", engager, asyncHandler(async (req: Request, res: Response) => {
+  const id = userId(req);
+  if (!req.activeRole) throw new UnauthorizedError();
+  success(res, { review: await svc.recordEngagementReview(id, req.activeRole, req.params.workerId, req.body ?? {}) }, 201);
+}));
 
 export default router;

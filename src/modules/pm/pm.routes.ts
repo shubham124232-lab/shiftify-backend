@@ -17,6 +17,7 @@ router.get   ("/participants/:participantId/budget-statement",        asyncHandl
 
 // Load board — plan manager posts referral on behalf of linked participant
 router.post  ("/referral",                                           asyncHandler(ctrl.postReferral));
+router.put   ("/referral/:jobId",                                    asyncHandler(ctrl.updateReferral));
 
 // List referrals posted by this PM
 router.get   ("/referrals",                                          asyncHandler(ctrl.listReferrals));

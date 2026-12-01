@@ -25,6 +25,9 @@ import coordinatorRoutes  from "./modules/coordinators/coordinator.routes";
 import savedSearchRoutes  from "./modules/saved-searches/saved-search.routes";
 import coordinatorConnectionRoutes from "./modules/coordinator-connections/coordinator-connection.routes";
 import savedProfessionalRoutes     from "./modules/saved-professionals/saved-professional.routes";
+import supportPersonRoutes          from "./modules/support-persons/support-person.routes";
+import teamMemberRoutes             from "./modules/team-members/team-member.routes";
+import shiftBlastRoutes             from "./modules/shift-blasts/shift-blast.routes";
 import jobInviteRoutes             from "./modules/job-invites/job-invite.routes";
 import providerOrgRoutes            from "./modules/provider-org/provider-org.routes";
 import providerWorkspaceRoutes      from "./modules/provider-workspace/provider-workspace.routes";
@@ -38,6 +41,7 @@ import publicShiftboardRoutes       from "./modules/public-shiftboard/public-shi
 import publicHomeRoutes            from "./modules/public-home/public-home.routes";
 import workerCheckRoutes           from "./modules/worker-checks/worker-checks.routes";
 import coordinatorCaseRoutes       from "./modules/coordinator-cases/coordinator-case.routes";
+import providerCaseRoutes          from "./modules/provider-cases/provider-case.routes";
 import { errorMiddleware } from "./middleware/error.middleware";
 import { requireAuth }    from "./middleware/auth.middleware";
 import { asyncHandler }   from "./utils/async-handler";
@@ -115,6 +119,9 @@ app.use("/coordinators",  coordinatorRoutes);
 app.use("/saved-searches", savedSearchRoutes);
 app.use("/coordinator-connections", coordinatorConnectionRoutes);
 app.use("/saved-professionals",     savedProfessionalRoutes);
+app.use("/support-persons",         supportPersonRoutes);
+app.use("/team-members",            teamMemberRoutes);
+app.use("/shift-blasts",            shiftBlastRoutes);
 app.use("/job-invites",             jobInviteRoutes);
 app.use("/provider-org",            providerOrgRoutes);
 app.use("/provider-workspace",      providerWorkspaceRoutes);
@@ -126,6 +133,7 @@ app.use("/direct-inquiries",         directInquiryRoutes);
 app.use("/public-profiles",          publicProfileRoutes);
 app.use("/worker-checks",            workerCheckRoutes);
 app.use("/coordinator-cases",        coordinatorCaseRoutes);
+app.use("/provider-cases",           providerCaseRoutes);
 
 // ── 404 ─────────────────────────────────────────────────────────────────────
 app.use((_req, res) => {

@@ -98,6 +98,7 @@ export const createJobSchema = z.object({
   internalNote:           z.string().max(2000).optional(),
   // Provider staffing wizard
   branchId:               z.string().uuid().optional(),
+  providerCaseId:         z.string().uuid().optional(),
   requestType:            z.string().max(40).optional(),
   responsibleAdminUserId: z.string().uuid().optional(),
   workersRequired:        z.number().int().min(1).max(50).optional(),
@@ -166,6 +167,8 @@ export const jobFiltersSchema = z.object({
   duration:         z.enum(["SHORT","MEDIUM","LONG"]).optional(),
   minRate:          z.coerce.number().min(0).max(9999).optional(),
   maxDistanceKm:    z.coerce.number().min(1).max(2000).optional(),
+  // Support Worker demo "Nearby shifts": measure from this suburb instead of the worker's saved suburb.
+  originSuburb:     z.string().trim().min(2).max(80).optional(),
   timeOfDay:        z.enum(["MORNING","AFTERNOON","EVENING","OVERNIGHT"]).optional(),
   participantTransport: z.coerce.boolean().optional(),
   // SW doc Window 16 — requirement-based filters (read from the request's workerPreferences).
@@ -281,6 +284,7 @@ export const updateDraftJobSchema = z.object({
   workerPreferences:      z.record(z.string(), z.unknown()).optional(),
   internalNote:           z.string().max(2000).optional(),
   branchId:               z.string().uuid().optional(),
+  providerCaseId:         z.string().uuid().optional(),
   requestType:            z.string().max(40).optional(),
   responsibleAdminUserId: z.string().uuid().optional(),
   workersRequired:        z.number().int().min(1).max(50).optional(),
@@ -290,6 +294,11 @@ export const updateDraftJobSchema = z.object({
   safetyFlags:            z.record(z.string(), z.unknown()).optional(),
   emergencyContactName:   z.string().max(120).optional(),
   emergencyContactPhone:  phoneOptional,
+  contactPreferences:     z.record(z.string(), z.unknown()).optional(),
+  // Participant demo wizard "Continue draft": the timing band follows the edited start (drafts only).
+  urgency:                UrgencyEnum.optional(),
+  participantPostedAs:    z.string().max(40).optional(),
+  durationType:           z.string().max(40).optional(),
 }).strict();
 
 // ─── Provider assigns a worker after being selected ──────────────────────────
@@ -326,6 +335,8 @@ export const proposeMeetAndGreetSchema = z.object({
   location:      z.string().max(300).optional(),
   cost:          z.enum(["FREE", "AGREED_RATE", "DISCUSS"]),
   topics:        z.array(z.enum(["SUPPORT_NEEDS", "SCHEDULE", "RATE", "COMPATIBILITY", "QUESTIONS"])).optional(),
+  // Free-text "Topics / questions"; stored in the same list, in place of the fixed codes.
+  topicsNote:    z.string().trim().min(1).max(500).optional(),
 }).strict();
 
 export const respondMeetAndGreetSchema = z.object({
@@ -453,3 +464,9 @@ export type SaveWorkerNoteInput         = z.infer<typeof saveWorkerNoteSchema>;
 export type BookmarkJobInput            = z.infer<typeof bookmarkJobSchema>;
 export type ExtendJobInput             = z.infer<typeof extendJobSchema>;
 export type CloseConnectionInput        = z.infer<typeof closeConnectionSchema>;
+
+// PATCH /jobs/:id/filled-externally
+export const filledExternallySchema = z.object({
+  note:      z.string().trim().min(1, "Add a private note").max(1000),
+  confirmed: z.literal(true, { message: "Confirm that this support was arranged outside Shiftify" }),
+}).strict();

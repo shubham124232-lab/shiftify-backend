@@ -7,6 +7,7 @@ import {
   BadRequestError,
 } from "../../lib/errors";
 import { notify } from "../../lib/notify";
+import { authorityLapsed, nextAuthorityReview } from "../../lib/authority";
 import type { UserRole, CoordinatorInitiator } from "@prisma/client";
 import type {
   CreateCoordinatorConnectionInput,
@@ -193,8 +194,9 @@ export async function respondToConnection(
           canConfirmBookings:    asked.canConfirmBookings === true,
           canManageReplacements: asked.canManageReplacements === true,
           requestedPermissions:  Prisma.DbNull,
+          authorityReviewAt:     nextAuthorityReview(),
         }
-      : { status: newStatus },
+      : { status: newStatus, ...(newStatus === "ACCEPTED" ? { authorityReviewAt: nextAuthorityReview() } : {}) },
     include: INCLUDE,
   });
 
@@ -229,7 +231,7 @@ export async function updatePermissions(
 
   return prisma.coordinatorParticipantConnection.update({
     where: { id: connectionId },
-    data:  input,
+    data:  { ...input, authorityReviewAt: nextAuthorityReview() },
     include: INCLUDE,
   });
 }
@@ -363,6 +365,7 @@ export async function respondToPermissionRequest(
     where: { id: connectionId },
     data: {
       ...grant,
+      ...(input.action === "APPROVE" ? { authorityReviewAt: nextAuthorityReview() } : {}),
       permissionRequestPending: false,
       requestedPermissions:     Prisma.JsonNull,
     },
@@ -395,5 +398,8 @@ export async function assertCoordinatorPermission(
   });
   if (!conn || conn.status !== "ACCEPTED" || !conn[permission]) {
     throw new ForbiddenError("This participant hasn't granted you that permission");
+  }
+  if (authorityLapsed(conn)) {
+    throw new ForbiddenError("Current participant authority and permission are required. The authority review date has passed, so the participant needs to confirm your permissions again.");
   }
 }

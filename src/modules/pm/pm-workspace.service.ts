@@ -8,9 +8,18 @@
 import { offerDeadline } from "../../lib/offer-window";
 import { prisma } from "../../lib/prisma";
 import { notify } from "../../lib/notify";
+import { authorityLapsed, nextAuthorityReview } from "../../lib/authority";
 import { NotFoundError, ForbiddenError, BadRequestError, ConflictError, ApiError } from "../../lib/errors";
 import { subscriptionGated } from "../subscriptions/subscription.service";
+import { createParticipant } from "../linking/linking.service";
+import { closeOpenRequest, FILLED_EXTERNALLY } from "../jobs/job.service";
+import {
+  pmCaseDetailsSchema, PM_CASE_FILE_TYPES,
+  type CloseReferralInput, type ReferralRecordInput, type PmItemInput,
+} from "../../validators/pm-workspace.schema";
+import { parse } from "../../utils/validate";
 import type { Prisma, PmCase } from "@prisma/client";
+import { storeRecordFile, recordFileLink, removeRecordFile, type Upload } from "./pm-files.service";
 
 const db = prisma;
 
@@ -46,6 +55,7 @@ export async function requirePmPermission(pmUserId: string, participantUserId: s
   const c = await caseFor(pmUserId, participantUserId);
   if (!c || c.permissionStatus !== "APPROVED") throw new ForbiddenError("The participant hasn't approved access for this case yet. Pending authority doesn't unlock private information or sourcing.");
   if (!cleanPerms(c.approvedPermissions).includes(perm)) throw new ForbiddenError(`The participant hasn't approved "${PM_PERMISSION_LABELS[perm]}" for this case.`);
+  if (authorityLapsed(c)) throw new ForbiddenError(`Current participant authority and "${PM_PERMISSION_LABELS[perm]}" permission are required. The authority review date has passed, so request the participant's approval again.`);
   return c;
 }
 
@@ -56,7 +66,7 @@ export async function listCases(pmUserId: string) {
     prisma.planManagerConnection.findMany({
       where: { planManagerUserId: pmUserId, status: { in: ["PENDING", "ACCEPTED"] } },
       orderBy: { updatedAt: "desc" },
-      include: { client: { select: { id: true, name: true, defaultSuburb: true } } },
+      include: { client: { select: { id: true, name: true, defaultSuburb: true, accountType: true, parentUserId: true } } },
     }),
     db.pmCase.findMany({ where: { planManagerUserId: pmUserId } }) as Promise<CaseRow[]>,
   ]);
@@ -66,7 +76,7 @@ export async function listCases(pmUserId: string) {
   const caseBy = new Map(cases.map((c) => [c.participantUserId, c]));
   return conns.map((c) => {
     const k = caseBy.get(c.clientUserId);
-    const approved = k?.permissionStatus === "APPROVED";
+    const approved = k?.permissionStatus === "APPROVED" && !authorityLapsed(k);
     return {
       connectionId: c.id,
       connectionStatus: c.status,
@@ -82,8 +92,14 @@ export async function listCases(pmUserId: string) {
       approvedPermissions: approved ? cleanPerms(k?.approvedPermissions) : [],
       requestedPermissions: cleanPerms(k?.requestedPermissions),
       fundingRoute: approved ? k?.fundingRoute ?? null : null,
+      // Plan Manager demo case card shows the service sourcing needs once access is approved.
+      needs: approved ? ((k?.details as { serviceNeeds?: string } | null)?.serviceNeeds ?? null) : null,
       openReferrals: openBy.get(c.clientUserId) ?? 0,
       archived: !!k?.archivedAt,
+      // Plan Manager demo "Managed": an authorised case the Plan Manager added, with no participant account of its own.
+      managed: c.client.accountType === "MANAGED" && c.client.parentUserId === pmUserId,
+      authorityReviewAt: k?.authorityReviewAt ?? null,
+      authorityLapsed: !!k && authorityLapsed(k),
     };
   });
 }
@@ -95,6 +111,7 @@ function initials(name: string) {
 export interface CaseInput {
   preferredName?: string; area?: string; fundingRoute?: string; authorisingRole?: string; authorisingPerson?: string;
   sourcingAuthority?: boolean; permissions?: string[];
+  details?: unknown;
 }
 
 /** Create the case or request changed permissions. Asking for anything new sends it back to the participant. */
@@ -105,8 +122,9 @@ export async function saveCase(pmUserId: string, participantUserId: string, inpu
   if (requested.length === 0) throw new BadRequestError("Choose at least one permission to request.");
   if (requested.includes("SOURCE") && !input.sourcingAuthority) throw new BadRequestError("Record explicit sourcing authority before requesting the Source permission. Plan management alone does not confer sourcing authority.");
   const existing = await caseFor(pmUserId, participantUserId);
-  const approved = existing?.permissionStatus === "APPROVED" ? cleanPerms(existing.approvedPermissions) : [];
-  const needsApproval = !existing || existing.permissionStatus !== "APPROVED" || requested.some((p) => !approved.includes(p));
+  const current = !!existing && existing.permissionStatus === "APPROVED" && !authorityLapsed(existing);
+  const approved = current ? cleanPerms(existing!.approvedPermissions) : [];
+  const needsApproval = !current || requested.some((p) => !approved.includes(p));
   const data = {
     preferredName: input.preferredName?.trim() || null,
     area: input.area?.trim() || null,
@@ -118,6 +136,8 @@ export async function saveCase(pmUserId: string, participantUserId: string, inpu
     // Narrowing permissions takes effect at once; widening waits for the participant.
     ...(needsApproval ? { permissionStatus: "PENDING" } : { approvedPermissions: approved.filter((p) => requested.includes(p)) }),
     revokedAt: null,
+    // Sent only by clients that collect the extra case fields; otherwise the stored values are kept.
+    ...(input.details !== undefined ? { details: parse(pmCaseDetailsSchema, input.details) as Prisma.InputJsonValue } : {}),
   };
   const saved: CaseRow = await db.pmCase.upsert({
     where: { planManagerUserId_participantUserId: { planManagerUserId: pmUserId, participantUserId } },
@@ -129,6 +149,37 @@ export async function saveCase(pmUserId: string, participantUserId: string, inpu
       "Your Plan Manager asked for permission to help with your support. Review what they asked for on My Support Team.", { caseId: saved.id }, "PM_CONNECTION_REQUEST");
   }
   return saved;
+}
+
+/** Plan Manager demo "Add authorised case": a managed case recorded under explicit authority, with no participant
+ *  account needed. Needs active Basic. The case opens with all six permissions and an authority review date. */
+export async function createManagedCase(pmUserId: string, input: CaseInput & { authorityConfirmed?: boolean; consent?: boolean; ageGroup?: string; postcode?: string }) {
+  if (!(await subscriptionGated(pmUserId, "PLAN_MANAGER"))) {
+    throw new ApiError(403, "SUBSCRIPTION_REQUIRED", "Activate Basic to add participant cases. Existing cases and records stay available.");
+  }
+  const name = (input.preferredName ?? "").trim();
+  const suburb = (input.area ?? "").trim();
+  const postcode = (input.postcode ?? "").trim();
+  if (!name || !suburb) throw new BadRequestError("Enter the preferred name and suburb.");
+  if (!/^\d{4}$/.test(postcode)) throw new BadRequestError("Enter a four-digit postcode.");
+  if (!(input.authorisingPerson ?? "").trim()) throw new BadRequestError("Enter the authorising person.");
+  if (input.authorityConfirmed !== true) throw new BadRequestError("Confirm you have current, explicit authority for sourcing and the information recorded.");
+  if (input.consent !== true) throw new BadRequestError("Confirm the participant or authorised representative can review and withdraw access.");
+  const participantType = ({ Participant: "SELF", Nominee: "NOMINEE", Guardian: "GUARDIAN" } as Record<string, string>)[input.authorisingRole ?? ""] ?? "AUTHORISED_REPRESENTATIVE";
+  const created = await createParticipant({
+    parentUserId: pmUserId, name, preferredName: name, ageGroup: input.ageGroup === "Child / young person" ? "CHILD" : "ADULT",
+    suburb, postcode, participantType, authorisingPersonName: input.authorisingPerson?.trim(), fundingManagementType: "PLAN_MANAGED",
+  });
+  await prisma.planManagerConnection.create({ data: { planManagerUserId: pmUserId, clientUserId: created.id, initiatedBy: "PLAN_MANAGER", status: "ACCEPTED" } });
+  const all = [...PM_PERMISSIONS];
+  return db.pmCase.create({
+    data: {
+      planManagerUserId: pmUserId, participantUserId: created.id, preferredName: name, area: suburb, fundingRoute: input.fundingRoute?.trim() || "Plan-managed",
+      authorisingRole: input.authorisingRole?.trim() || null, authorisingPerson: input.authorisingPerson?.trim() || null, sourcingAuthority: true,
+      requestedPermissions: all, approvedPermissions: all, permissionStatus: "APPROVED", approvedAt: new Date(), authorityReviewAt: nextAuthorityReview(),
+      ...(input.details !== undefined ? { details: parse(pmCaseDetailsSchema, input.details) as Prisma.InputJsonValue } : {}),
+    },
+  });
 }
 
 /** "Add or connect": request a connection with an existing participant account by email, with the chosen permissions.
@@ -153,18 +204,27 @@ export async function connectParticipant(pmUserId: string, email: string, input:
 }
 
 export async function getCase(pmUserId: string, participantUserId: string) {
-  const c = await caseFor(pmUserId, participantUserId);
-  if (!c) throw new NotFoundError("Case not found");
-  const approved = c.permissionStatus === "APPROVED";
-  const participant = await prisma.user.findUnique({ where: { id: participantUserId }, select: { id: true, name: true, defaultSuburb: true } });
+  const found = await caseFor(pmUserId, participantUserId);
+  // Connected participant with no permission request yet: show the "Participant permission" panel (Not requested).
+  const conn = found ? null : await prisma.planManagerConnection.findUnique({ where: { planManagerUserId_clientUserId: { planManagerUserId: pmUserId, clientUserId: participantUserId } } });
+  if (!found && (!conn || !["PENDING", "ACCEPTED"].includes(conn.status))) throw new NotFoundError("Case not found");
+  const c = found ?? ({
+    id: "", planManagerUserId: pmUserId, participantUserId, preferredName: null, area: null, fundingRoute: null, authorisingRole: null, authorisingPerson: null,
+    sourcingAuthority: false, requestedPermissions: [], approvedPermissions: [], permissionStatus: conn!.status === "PENDING" ? "PENDING" : "NOT_REQUESTED",
+    approvedAt: null, authorityReviewAt: null, notes: [], files: [], archivedAt: null, details: {},
+  } as unknown as CaseRow);
+  const approved = c.permissionStatus === "APPROVED" && !authorityLapsed(c);
+  const participant = await prisma.user.findUnique({ where: { id: participantUserId }, select: { id: true, name: true, defaultSuburb: true, accountType: true, parentUserId: true } });
   const referrals = approved ? await prisma.supportRequest.findMany({
     where: { postedByUserId: pmUserId, forParticipantUserId: participantUserId },
     orderBy: { createdAt: "desc" },
-    select: { id: true, title: true, status: true, urgency: true, scheduledStartAt: true, visibilityTarget: true, _count: { select: { applications: true } } },
+    select: { id: true, title: true, status: true, urgency: true, category: true, suburb: true, scheduledStartAt: true, visibilityTarget: true, _count: { select: { applications: true } } },
   }) : [];
   return {
-    case: approved ? c : { ...c, notes: [], files: [], preferredName: null, fundingRoute: null },
-    participant: { id: participant?.id, name: approved ? (c.preferredName || participant?.name) : initials(participant?.name ?? ""), suburb: c.area || participant?.defaultSuburb || null },
+    case: approved ? c : { ...c, notes: [], files: [], preferredName: null, fundingRoute: null, details: {} },
+    fileTypes: PM_CASE_FILE_TYPES,
+    participant: { id: participant?.id, name: approved ? (c.preferredName || participant?.name) : initials(participant?.name ?? ""), suburb: c.area || participant?.defaultSuburb || null,
+      managed: participant?.accountType === "MANAGED" && participant?.parentUserId === pmUserId },
     referrals,
     permissionLabels: PM_PERMISSION_LABELS,
   };
@@ -178,13 +238,31 @@ export async function addCaseNote(pmUserId: string, participantUserId: string, t
   return db.pmCase.update({ where: { id: c.id }, data: { notes } });
 }
 
-export async function addCaseFile(pmUserId: string, participantUserId: string, name: string) {
+export async function addCaseFile(pmUserId: string, participantUserId: string, name: string, type?: unknown, upload?: Upload) {
   const c = await requirePmPermission(pmUserId, participantUserId, "VIEW");
   const n = (name ?? "").trim();
   if (!n) throw new BadRequestError("Enter the file name.");
-  // Protected documents keep filename metadata only until secure storage is connected.
-  const files = [...(Array.isArray(c.files) ? c.files : []), { id: `f-${Date.now()}`, name: n.slice(0, 200), at: new Date().toISOString() }];
+  const fileType = (PM_CASE_FILE_TYPES as readonly unknown[]).includes(type) ? (type as string) : "Other";
+  const fileId = `f-${Date.now()}`;
+  if (upload) await storeRecordFile(pmUserId, `case:${c.id}:${fileId}`, upload);
+  const files = [...(Array.isArray(c.files) ? c.files : []), { id: fileId, name: n.slice(0, 200), type: fileType, at: new Date().toISOString() }];
   return db.pmCase.update({ where: { id: c.id }, data: { files } });
+}
+
+/** Opening a case file needs the same current participant permission as seeing the case. */
+export async function caseFileLink(pmUserId: string, participantUserId: string, fileId: string) {
+  const c = await requirePmPermission(pmUserId, participantUserId, "VIEW");
+  return recordFileLink(pmUserId, `case:${c.id}:${fileId}`);
+}
+
+export async function attachItemFile(pmUserId: string, id: string, upload: Upload) {
+  const item = await db.pmWorkspaceItem.findFirst({ where: { id, planManagerUserId: pmUserId, kind: "DOCUMENT_RECORD" }, select: { id: true } });
+  if (!item) throw new NotFoundError("Record not found");
+  await storeRecordFile(pmUserId, `item:${id}`, upload);
+}
+
+export async function itemFileLink(pmUserId: string, id: string) {
+  return recordFileLink(pmUserId, `item:${id}`);
 }
 
 export async function archiveCase(pmUserId: string, participantUserId: string, archived: boolean) {
@@ -209,6 +287,7 @@ export async function listMyPmCases(participantUserId: string) {
     requestedPermissions: cleanPerms(c.requestedPermissions),
     approvedPermissions: cleanPerms(c.approvedPermissions),
     sourcingAuthority: c.sourcingAuthority,
+    authorityReviewAt: c.authorityReviewAt,
     updatedAt: c.updatedAt,
   }));
 }
@@ -229,7 +308,7 @@ export async function respondToPmCase(participantUserId: string, caseId: string,
   const requested = cleanPerms(c.requestedPermissions);
   const chosen = permissions ? cleanPerms(permissions).filter((p) => requested.includes(p)) : requested;
   if (chosen.length === 0) throw new BadRequestError("Choose at least one permission to approve, or decline the request.");
-  const updated = await db.pmCase.update({ where: { id: c.id }, data: { permissionStatus: "APPROVED", approvedPermissions: chosen, approvedAt: new Date(), revokedAt: null } });
+  const updated = await db.pmCase.update({ where: { id: c.id }, data: { permissionStatus: "APPROVED", approvedPermissions: chosen, approvedAt: new Date(), authorityReviewAt: nextAuthorityReview(), revokedAt: null } });
   await prisma.planManagerConnection.updateMany({ where: { planManagerUserId: c.planManagerUserId, clientUserId: participantUserId, status: "PENDING" }, data: { status: "ACCEPTED" } });
   void notify.sendPushNotification(c.planManagerUserId, "Participant approved access", "A participant approved your requested permissions. The case is now open.", { caseId }, "PM_CONNECTION_ACCEPTED");
   return updated;
@@ -238,8 +317,15 @@ export async function respondToPmCase(participantUserId: string, caseId: string,
 // ─── Referral handoff ─────────────────────────────────────────────────────────
 
 export type HandoffStage = "RESPONSE" | "PROPOSED" | "PARTICIPANT_APPROVED" | "PARTICIPANT_DECLINED" | "PROFESSIONAL_ACCEPTED" | "PROFESSIONAL_DECLINED" | "CONNECTED" | "GAP_REOPENED";
+export const AGREEMENT_STATUSES = ["NOT_REQUESTED", "REQUESTED", "SENT_TO_PARTICIPANT", "AWAITING_SIGNATURE", "ARRANGED", "DISCOVERY_EXCEPTION"] as const;
+export const BILLING_STATUSES = ["NOT_CONFIRMED", "CONTACT_REQUESTED", "CONFIRMED"] as const;
+type AgreementStatus = (typeof AGREEMENT_STATUSES)[number];
+type BillingStatus = (typeof BILLING_STATUSES)[number];
+const oneOf = <T extends string>(list: readonly T[], v: unknown): T | null => (list as readonly unknown[]).includes(v) ? (v as T) : null;
+
 export interface Readiness {
-  agreement?: "ARRANGED" | "DISCOVERY_EXCEPTION" | null;
+  agreement?: AgreementStatus | null;
+  billingStatus?: BillingStatus | null;
   billingRoute?: string | null;
   billingContact?: string | null;
   documentsReviewed?: boolean;
@@ -266,7 +352,7 @@ export const handoffOf = (app: { applicationData: unknown }): Handoff => {
 export function readinessMissing(h: Handoff): string[] {
   const r = h.readiness ?? {};
   const missing: string[] = [];
-  if (!r.agreement) missing.push("Agreement");
+  if (r.agreement !== "ARRANGED" && r.agreement !== "DISCOVERY_EXCEPTION") missing.push("Agreement");
   if (!r.billingRoute?.trim() || !r.billingContact?.trim()) missing.push("Billing route and contact");
   if (!r.documentsReviewed) missing.push("Documents reviewed");
   if (!r.handoverContact?.trim()) missing.push("Handover contact");
@@ -303,6 +389,13 @@ export async function proposeToParticipant(pmUserId: string, jobId: string, appI
   if (job.applicationDeadlineAt && job.applicationDeadlineAt < new Date()) throw new BadRequestError("The response deadline for this referral has passed.");
   const h = handoffOf(app);
   if (h.stage !== "RESPONSE" && h.stage !== "GAP_REOPENED") throw new ConflictError("This response has already been proposed to the participant.");
+  const others = await prisma.jobApplication.findMany({
+    where: { jobId, id: { not: appId }, status: { notIn: ["DECLINED", "WITHDRAWN"] } },
+    select: { applicationData: true },
+  });
+  if (others.some((o) => ["PROPOSED", "PARTICIPANT_APPROVED", "CONNECTED"].includes(handoffOf(o).stage))) {
+    throw new ConflictError("This referral already has an active proposal. Finish or reopen it before proposing another professional.");
+  }
   const updated = await saveHandoff(appId, app, { ...h, stage: "PROPOSED", proposedAt: new Date().toISOString(), reason: null }, "SHORTLISTED");
   void notify.sendPushNotification(job.forParticipantUserId, "Your Plan Manager proposed a support option",
     `Review the proposed option for "${job.title}" and choose whether to go ahead.`, { jobId }, "JOB_SHORTLISTED");
@@ -398,7 +491,8 @@ export async function updateReadiness(pmUserId: string, jobId: string, appId: st
   const h = handoffOf(app);
   const r: Readiness = {
     ...(h.readiness ?? {}),
-    ...(input.agreement !== undefined ? { agreement: input.agreement === "ARRANGED" || input.agreement === "DISCOVERY_EXCEPTION" ? input.agreement : null } : {}),
+    ...(input.agreement !== undefined ? { agreement: oneOf(AGREEMENT_STATUSES, input.agreement) } : {}),
+    ...(input.billingStatus !== undefined ? { billingStatus: oneOf(BILLING_STATUSES, input.billingStatus) } : {}),
     ...(input.billingRoute !== undefined ? { billingRoute: input.billingRoute?.slice(0, 200) ?? null } : {}),
     ...(input.billingContact !== undefined ? { billingContact: input.billingContact?.slice(0, 200) ?? null } : {}),
     ...(input.documentsReviewed !== undefined ? { documentsReviewed: !!input.documentsReviewed } : {}),
@@ -468,7 +562,7 @@ export async function listWorkspaceReferrals(pmUserId: string) {
     take: 200,
     select: {
       id: true, title: true, status: true, urgency: true, category: true, suburb: true, state: true, scheduledStartAt: true,
-      visibilityTarget: true, createdAt: true, isRecurring: true, applicationDeadlineAt: true, forParticipantUserId: true,
+      visibilityTarget: true, createdAt: true, isRecurring: true, applicationDeadlineAt: true, forParticipantUserId: true, closedReasonCategory: true,
       forParticipant: { select: { name: true } },
       applications: { select: { id: true, status: true, applicationData: true } },
     },
@@ -508,8 +602,10 @@ export async function listHandoffs(pmUserId: string) {
 export async function myHandoffActions(userId: string, jobId: string) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { id: true, forParticipantUserId: true, scheduledStartAt: true, postedBy: { select: { roles: { select: { role: true } } } } } });
   if (!job || !job.postedBy.roles.some((r) => r.role === "PLAN_MANAGER")) return [];
+  // The participant sees every response on their referral; anyone else sees only their own.
+  // (Prisma drops an empty `{}` inside OR, so the filter has to be switched, not widened.)
   const apps = await prisma.jobApplication.findMany({
-    where: { jobId, OR: [{ applicantUserId: userId }, ...(job.forParticipantUserId === userId ? [{}] : [])] },
+    where: job.forParticipantUserId === userId ? { jobId } : { jobId, applicantUserId: userId },
     select: { id: true, applicantUserId: true, applicationData: true, applicant: { select: { name: true, providerProfile: { select: { businessName: true } } } } },
   });
   return apps.map((a) => {
@@ -519,4 +615,158 @@ export async function myHandoffActions(userId: string, jobId: string) {
     const respondBy = role === "PROFESSIONAL" ? handoffRespondBy(h, job.scheduledStartAt)?.toISOString() ?? null : null;
     return { appId: a.id, role, stage: h.stage, pending, respondBy, professional: a.applicant.providerProfile?.businessName || a.applicant.name };
   }).filter((x) => x.stage !== "RESPONSE");
+}
+
+// ─── Closing a referral ───────────────────────────────────────────────────────
+
+const CLOSE_AS = {
+  CANCELLED:         { outcome: "CANCELLED",      category: "PM_CANCELLED" },
+  SERVICE_GAP:       { outcome: "UNFILLED",       category: "PM_SERVICE_GAP" },
+  CLOSED_EXTERNALLY: { outcome: "NOT_PROCEEDING", category: FILLED_EXTERNALLY },
+} as const;
+
+async function ownReferral(pmUserId: string, jobId: string) {
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { id: true, postedByUserId: true, forParticipantUserId: true } });
+  if (!job) throw new NotFoundError("Referral not found");
+  if (job.postedByUserId !== pmUserId) throw new ForbiddenError("This isn't your referral.");
+  return job;
+}
+
+/** Closing a referral records the outcome only; it cancels no service agreement or existing support. */
+export async function closeReferral(pmUserId: string, jobId: string, input: CloseReferralInput) {
+  const job = await ownReferral(pmUserId, jobId);
+  await requirePmPermission(pmUserId, job.forParticipantUserId, "RECORD_OUTCOMES");
+  return closeOpenRequest(jobId, pmUserId, { ...CLOSE_AS[input.outcome], note: input.reason });
+}
+
+// ─── Private referral record: owner, follow-up date and notes ─────────────────
+
+export async function getReferralRecord(pmUserId: string, jobId: string) {
+  await ownReferral(pmUserId, jobId);
+  const record = await db.pmReferralRecord.findUnique({ where: { jobId } });
+  return record ?? { jobId, planManagerUserId: pmUserId, ownerTeamMemberId: null, followUpAt: null, notes: [] };
+}
+
+export async function saveReferralRecord(pmUserId: string, jobId: string, input: ReferralRecordInput) {
+  const job = await ownReferral(pmUserId, jobId);
+  await requirePmPermission(pmUserId, job.forParticipantUserId, "VIEW");
+  if (input.ownerTeamMemberId) {
+    const member = await db.orgTeamMember.findFirst({
+      where: { id: input.ownerTeamMemberId, ownerUserId: pmUserId, ownerRole: "PLAN_MANAGER", status: { not: "DEACTIVATED" }, assignedCaseIds: { has: job.forParticipantUserId } },
+      select: { id: true },
+    });
+    if (!member) throw new BadRequestError("Choose a team member who is assigned to this participant case.");
+  }
+  const data = {
+    ...(input.ownerTeamMemberId !== undefined ? { ownerTeamMemberId: input.ownerTeamMemberId } : {}),
+    ...(input.followUpAt !== undefined ? { followUpAt: input.followUpAt ? new Date(input.followUpAt) : null } : {}),
+  };
+  return db.pmReferralRecord.upsert({ where: { jobId }, create: { jobId, planManagerUserId: pmUserId, ...data }, update: data });
+}
+
+export async function addReferralNote(pmUserId: string, jobId: string, note: string) {
+  const job = await ownReferral(pmUserId, jobId);
+  await requirePmPermission(pmUserId, job.forParticipantUserId, "VIEW");
+  const current = await db.pmReferralRecord.findUnique({ where: { jobId }, select: { notes: true } });
+  const notes = [...(Array.isArray(current?.notes) ? current.notes : []), { id: `n-${Date.now()}`, text: note, at: new Date().toISOString() }] as Prisma.InputJsonValue;
+  return db.pmReferralRecord.upsert({ where: { jobId }, create: { jobId, planManagerUserId: pmUserId, notes }, update: { notes } });
+}
+
+/** Follow-up dates for the Follow-up Calendar. */
+// ─── Plan Manager demo "Shared requests" ──────────────────────────────────────
+// Open requests posted by someone else for a participant whose case has approved, current Plan Manager access.
+// Only the shared summary is returned: no address, no participant identity beyond the case's preferred name.
+
+async function sharedParticipantIds(pmUserId: string) {
+  const cases: CaseRow[] = await db.pmCase.findMany({ where: { planManagerUserId: pmUserId, permissionStatus: "APPROVED", archivedAt: null } });
+  return cases.filter((c) => !authorityLapsed(c) && cleanPerms(c.approvedPermissions).includes("VIEW")).map((c) => c.participantUserId);
+}
+
+export async function listSharedRequests(pmUserId: string) {
+  const ids = await sharedParticipantIds(pmUserId);
+  if (!ids.length) return [];
+  const jobs = await prisma.supportRequest.findMany({
+    where: { forParticipantUserId: { in: ids }, postedByUserId: { not: pmUserId }, status: "OPEN", scheduledStartAt: { gt: new Date() } },
+    orderBy: { scheduledStartAt: "asc" },
+    take: 100,
+    select: {
+      id: true, title: true, urgency: true, category: true, suburb: true, scheduledStartAt: true, description: true, fundingType: true,
+      postedByUserId: true, forParticipantUserId: true, postedBy: { select: { roles: { select: { role: true } } } },
+    },
+  });
+  return jobs.map(({ postedBy, postedByUserId, forParticipantUserId, ...j }) => ({
+    ...j,
+    participantId: forParticipantUserId,
+    poster: postedByUserId === forParticipantUserId ? "Participant"
+      : postedBy.roles.some((r) => r.role === "COORDINATOR") ? "Support Coordinator"
+      : postedBy.roles.some((r) => r.role === "PROVIDER") ? "Provider" : "Participant",
+  }));
+}
+
+/** "Suggest professional to request owner": sends the poster a profile suggestion. Links no case, shares no private details. */
+export async function suggestProfessional(pmUserId: string, jobId: string, professionalUserId: string, message: string) {
+  await requireBasic(pmUserId);
+  const ids = await sharedParticipantIds(pmUserId);
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { id: true, title: true, status: true, postedByUserId: true, forParticipantUserId: true } });
+  if (!job || job.status !== "OPEN" || job.postedByUserId === pmUserId || !ids.includes(job.forParticipantUserId)) throw new NotFoundError("That shared request isn't available.");
+  const pro = await prisma.user.findUnique({ where: { id: professionalUserId }, select: { id: true, name: true, status: true, roles: { select: { role: true } } } });
+  if (!pro || pro.status !== "ACTIVE" || !pro.roles.some((r) => r.role === "PROVIDER" || r.role === "SUPPORT_WORKER")) throw new BadRequestError("Choose a provider or support worker.");
+  const text = (message ?? "").trim().slice(0, 1000);
+  if (!text) throw new BadRequestError("Write a message to the request owner.");
+  await notify.sendPushNotification(job.postedByUserId, "A Plan Manager suggested a professional",
+    `${pro.name} may suit "${job.title}". ${text}`, { jobId, professionalUserId }, "NEW_MESSAGE");
+  return { suggested: true };
+}
+
+export async function listFollowUps(pmUserId: string) {
+  const records = await db.pmReferralRecord.findMany({ where: { planManagerUserId: pmUserId, followUpAt: { not: null } }, orderBy: { followUpAt: "asc" }, take: 200 });
+  const jobs = await prisma.supportRequest.findMany({ where: { id: { in: records.map((r) => r.jobId) }, postedByUserId: pmUserId }, select: { id: true, title: true, forParticipantUserId: true } });
+  const byId = new Map(jobs.map((j) => [j.id, j]));
+  return records.filter((r) => byId.has(r.jobId)).map((r) => ({ jobId: r.jobId, title: byId.get(r.jobId)!.title, participantId: byId.get(r.jobId)!.forParticipantUserId, followUpAt: r.followUpAt }));
+}
+
+// ─── Reports ──────────────────────────────────────────────────────────────────
+
+/** The four report tiles, open needs per participant and the rows for the CSV export. Approved cases only. */
+export async function getReport(pmUserId: string) {
+  const [cases, referrals] = await Promise.all([listCases(pmUserId), listWorkspaceReferrals(pmUserId)]);
+  const visible = new Map(cases.filter((c) => c.approvedPermissions.includes("VIEW")).map((c) => [c.participant.id, c.participant.name]));
+  const rows = referrals.filter((r) => visible.has(r.forParticipantUserId));
+  const count = (list: typeof rows, display: string) => list.filter((r) => r.display === display).length;
+  return {
+    totals: {
+      openReferrals: count(rows, "Live"),
+      unresolvedGaps: count(rows, "Gap reopened"),
+      pendingReadiness: rows.filter((r) => r.display === "Proposed to participant" || r.display === "Offer sent").length,
+      connected: count(rows, "Connected"),
+    },
+    openNeeds: [...visible].map(([participantId, name]) => {
+      const own = rows.filter((r) => r.forParticipantUserId === participantId);
+      return { participantId, name, openReferrals: count(own, "Live"), gaps: count(own, "Gap reopened") };
+    }),
+    rows: rows.map((r) => ({ participantId: r.forParticipantUserId, title: r.title, participant: visible.get(r.forParticipantUserId)!, service: r.category, status: r.display, area: r.suburb })),
+  };
+}
+
+// ─── Documents & templates ────────────────────────────────────────────────────
+
+export async function listItems(pmUserId: string) {
+  return db.pmWorkspaceItem.findMany({ where: { planManagerUserId: pmUserId }, orderBy: { updatedAt: "desc" }, take: 500 });
+}
+
+export async function createItem(pmUserId: string, input: PmItemInput) {
+  return db.pmWorkspaceItem.create({ data: { planManagerUserId: pmUserId, ...input } });
+}
+
+export async function updateItem(pmUserId: string, id: string, input: PmItemInput) {
+  const item = await db.pmWorkspaceItem.findFirst({ where: { id, planManagerUserId: pmUserId }, select: { kind: true } });
+  if (!item) throw new NotFoundError("Record not found");
+  if ((item.kind === "DOCUMENT_RECORD") !== (input.kind === "DOCUMENT_RECORD")) throw new BadRequestError("A template can't be changed into a document record.");
+  return db.pmWorkspaceItem.update({ where: { id }, data: input });
+}
+
+export async function deleteItem(pmUserId: string, id: string) {
+  const { count } = await db.pmWorkspaceItem.deleteMany({ where: { id, planManagerUserId: pmUserId } });
+  if (count === 0) throw new NotFoundError("Record not found");
+  await removeRecordFile(pmUserId, `item:${id}`);
 }

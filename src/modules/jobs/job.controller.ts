@@ -22,6 +22,7 @@ import {
   workerPaymentStatusSchema,
   respondChangeRequestSchema,
   closeConnectionSchema,
+  filledExternallySchema,
   extendJobSchema,
   notifyRunningLateSchema,
   saveWorkerNoteSchema,
@@ -30,6 +31,7 @@ import {
   archiveThreadSchema,
 } from "../../validators/job.schema";
 import type { UserRole } from "@prisma/client";
+import { syncNetworkInvites } from "../pm/pm.service";
 
 function role(req: Request): UserRole {
   if (!req.activeRole) throw new UnauthorizedError("No active role");
@@ -106,6 +108,26 @@ export async function updateDraftJob(req: Request, res: Response): Promise<void>
   success(res, { job });
 }
 
+// DELETE /jobs/:id — unpublished drafts only
+export async function deleteDraftJob(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  await svc.deleteDraftJob(req.params.id, req.user.id);
+  success(res, { removed: true });
+}
+
+// GET /jobs/:id/activity
+export async function getJobActivity(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, { activity: await svc.getJobActivity(req.params.id, req.user.id) });
+}
+
+// PATCH /jobs/:id/filled-externally
+export async function markFilledExternally(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const { note } = parse(filledExternallySchema, req.body);
+  success(res, { job: await svc.markFilledExternally(req.params.id, req.user.id, note) });
+}
+
 // PATCH /jobs/:id/publish
 export async function publishJob(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
@@ -124,15 +146,22 @@ export async function assignWorker(req: Request, res: Response): Promise<void> {
 // PATCH /jobs/:id/confirm-assignment
 export async function confirmAssignment(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  const body = (req.body ?? {}) as { workerUserId?: unknown; rosterAuthorityConfirmed?: unknown };
+  const body = (req.body ?? {}) as { workerUserId?: unknown; rosterAuthorityConfirmed?: unknown; handoverConfirmed?: unknown };
   const job = await svc.confirmAssignment(req.params.id, req.user.id, {
     workerUserId: typeof body.workerUserId === "string" && body.workerUserId ? body.workerUserId : undefined,
     rosterAuthorityConfirmed: body.rosterAuthorityConfirmed === true,
+    handoverConfirmed: body.handoverConfirmed === true,
   });
   success(res, { job });
 }
 
 // PATCH /jobs/:id/start
+export async function confirmAttendance(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const job = await svc.confirmAttendance(req.params.id, req.user.id);
+  success(res, { job });
+}
+
 export async function startJob(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   const job = await svc.startJob(req.params.id, req.user.id);
@@ -214,6 +243,12 @@ export async function shortlistApplicant(req: Request, res: Response): Promise<v
   if (!req.user) throw new UnauthorizedError();
   const app = await svc.shortlistApplicant(req.params.id, req.params.appId, req.user.id);
   success(res, { application: app });
+}
+
+// PATCH /jobs/:id/applications/:appId/unshortlist
+export async function unshortlistApplicant(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, { application: await svc.unshortlistApplicant(req.params.id, req.params.appId, req.user.id) });
 }
 
 // PATCH /jobs/:id/applications/:appId/decline
@@ -411,7 +446,9 @@ export async function pauseJob(req: Request, res: Response): Promise<void> {
 // PATCH /jobs/:id/resume
 export async function resumeJob(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  success(res, { job: await svc.resumeJob(req.params.id, req.user.id) });
+  const job = await svc.resumeJob(req.params.id, req.user.id);
+  if (req.activeRole === "PLAN_MANAGER") await syncNetworkInvites(req.user.id, job.id).catch((e) => console.error("Preferred network sync failed", job.id, e));
+  success(res, { job });
 }
 
 // PATCH /jobs/:id/extend

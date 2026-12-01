@@ -44,6 +44,7 @@ const providerProfileBaseSchema = z.object({
   workersCompExpiryDate:             z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Invalid date").optional(),
   // Services
   coreServices:                      z.array(z.string()).optional(),
+  smsShiftOptIn:                     z.boolean().optional(), // the server records when
   offersSil:                         z.boolean().optional(),
   silType:                           z.enum(["SHARED", "INDIVIDUAL"]).optional(),
   silSupportLevel:                   z.enum(["FULL_TIME", "DROP_IN"]).optional(),

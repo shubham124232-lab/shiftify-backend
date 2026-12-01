@@ -431,7 +431,7 @@ export async function teamAvailability(providerUserId: string) {
       ...roster.map((m) => ({
         key: `R:${m.id}`, name: m.name, kind: "ROSTER" as const, branch: m.branch.name, skills: m.skills.map((k) => (/^[A-Z0-9_]+$/.test(k) ? categoryLabel(k) : k)), // codes become labels; typed labels stay as entered
         status: m.inviteStatus === "VERIFIED" ? "VERIFIED" : "INVITED", upcomingAssignments: 0,
-        relationship: m.relationshipType === "CONTRACTOR" ? "Contractor" : m.relationshipType === "OTHER" ? "Other verified relationship" : "Employee",
+        relationship: m.relationshipType === "CONTRACTOR" ? "Contractor" : m.relationshipType === "OTHER" ? "Agency relationship" : "Employee",
         access: m.accessLevel === "LIMITED" ? "Limited access" : "Personal assignment access",
         languages: m.languages, credentialStatus: m.credentialStatus, experienceYears: m.experienceYears,
       })),

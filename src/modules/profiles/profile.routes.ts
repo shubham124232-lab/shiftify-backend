@@ -7,6 +7,9 @@ import { requireAuth } from "../../middleware/auth.middleware";
 import { requireRole } from "../../middleware/role.middleware";
 import { blockManagedSelfService } from "../../middleware/managed.middleware";
 import * as ctrl from "./profile.controller";
+import * as verification from "../provider-verification/provider-verification.service";
+import { UnauthorizedError } from "../../lib/errors";
+import { success } from "../../utils/response";
 
 const router = Router();
 
@@ -34,6 +37,15 @@ router.post("/coordinator/invite-code", requireAuth, blockManagedSelfService, re
 router.patch("/participant",  requireAuth, blockManagedSelfService, requireRole("PARTICIPANT"),    asyncHandler(ctrl.upsertParticipant));
 router.patch("/worker",       requireAuth, blockManagedSelfService, requireRole("SUPPORT_WORKER"), asyncHandler(ctrl.upsertWorker));
 router.patch("/provider",     requireAuth, blockManagedSelfService, requireRole("PROVIDER"),       asyncHandler(ctrl.upsertProvider));
+// Minimum business checks (Verification centre).
+router.get("/provider/verification", requireAuth, requireRole("PROVIDER"), asyncHandler(async (req, res) => {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, await verification.getBusinessVerification(req.user.id));
+}));
+router.post("/provider/verification/submit", requireAuth, blockManagedSelfService, requireRole("PROVIDER"), asyncHandler(async (req, res) => {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, await verification.submitBusinessVerification(req.user.id));
+}));
 router.patch("/coordinator",  requireAuth, blockManagedSelfService, requireRole("COORDINATOR"),    asyncHandler(ctrl.upsertCoordinator));
 router.patch("/plan-manager", requireAuth, blockManagedSelfService, requireRole("PLAN_MANAGER"),   asyncHandler(ctrl.upsertPlanManager));
 

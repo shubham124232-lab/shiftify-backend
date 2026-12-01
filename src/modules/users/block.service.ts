@@ -39,6 +39,24 @@ export async function listBlocks(blockerUserId: string) {
   });
 }
 
+/** People this account has dealt with (request responses and direct enquiries): who "Limit contact" can be applied to. */
+export async function listBlockContacts(userId: string) {
+  const person = { select: { id: true, name: true } } as const;
+  const [asPoster, asApplicant, inquiries] = await Promise.all([
+    prisma.jobApplication.findMany({ where: { job: { postedByUserId: userId } }, select: { applicant: person }, orderBy: { createdAt: "desc" }, take: 200 }),
+    prisma.jobApplication.findMany({ where: { applicantUserId: userId }, select: { job: { select: { title: true, postedBy: person } } }, orderBy: { createdAt: "desc" }, take: 200 }),
+    prisma.directInquiry.findMany({ where: { OR: [{ senderUserId: userId }, { recipientUserId: userId }] }, select: { sender: person, recipient: person }, orderBy: { createdAt: "desc" }, take: 200 }),
+  ]);
+  const found = new Map<string, { id: string; name: string; record: string | null }>();
+  const add = (u: { id: string; name: string }, record: string | null) => {
+    if (u.id !== userId && !found.has(u.id)) found.set(u.id, { id: u.id, name: u.name, record });
+  };
+  asApplicant.forEach((a) => add(a.job.postedBy, a.job.title));
+  asPoster.forEach((a) => add(a.applicant, null));
+  inquiries.forEach((i) => { add(i.sender, null); add(i.recipient, null); });
+  return [...found.values()];
+}
+
 // Used by job.service.ts's sendMessage — true if anyone who has this user
 // blocked (with blockMessages on) is a party to the conversation.
 export async function isBlockedFromMessaging(senderUserId: string, partyUserIds: string[]) {

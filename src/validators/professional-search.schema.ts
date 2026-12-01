@@ -39,6 +39,12 @@ export const professionalSearchFiltersSchema = z.object({
   // submitted at all".
   documentsComplete: coercedBoolean,
 
+  // Plan Manager demo "Within N km": straight-line distance between suburb centres from this origin.
+  originSuburb: z.string().max(100).optional(),
+  originState: z.string().max(10).optional(),
+  originPostcode: z.string().max(10).optional(),
+  radiusKm: z.coerce.number().int().min(1).max(200).optional(),
+
   ...paginationSchema.shape,
 });
 

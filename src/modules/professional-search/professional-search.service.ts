@@ -11,10 +11,19 @@ import { prisma } from "../../lib/prisma";
 import { ApiError, ForbiddenError, NotFoundError, BadRequestError, ConflictError } from "../../lib/errors";
 import { cancellationRate } from "../jobs/job-scoring";
 import { workerAudienceWhere, toFirstNameInitial, maskLocation } from "../workers/worker-visibility";
+import { visibleWorkerIds } from "../worker-checks/worker-checks.service";
 import { hasActiveAddOn } from "../subscriptions/subscription.service";
 import { missingRequiredDocs } from "../../middleware/marketplace.middleware";
 import { assertCoordinatorPermission } from "../coordinator-connections/coordinator-connection.service";
+import { resolveJobCentroid } from "../../lib/au-postcode-centroids";
+import { haversineKm } from "../../lib/geo";
 import type { UserRole } from "@prisma/client";
+
+/** A suburb or postcode centre, never the state-capital fallback (that would make distances meaningless). */
+function suburbCentre(suburb?: string | null, state?: string | null, postcode?: string | null) {
+  const c = resolveJobCentroid(suburb, state, postcode);
+  return c && c !== resolveJobCentroid(undefined, state) ? c : null;
+}
 import type { ProfessionalSearchFiltersInput, InviteFromSearchInput } from "../../validators/professional-search.schema";
 
 // Coordinator needs the Growth add-on to search directly — same gate
@@ -30,6 +39,8 @@ const GROWTH_ADD_ON_KEY = "COORDINATOR_GROWTH";
 // the DB level. CANDIDATE_CAP keeps that bounded; if this journey needs true
 // DB-level array filtering at scale later, that's a follow-up, not this pass.
 const CANDIDATE_CAP = 300;
+
+const jsonStringArray = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
 function includesCI(arr: unknown, needle: string): boolean {
   if (!Array.isArray(arr)) return false;
@@ -252,7 +263,8 @@ async function searchWorkers(
     },
   });
 
-  let filtered = candidates;
+  const visible = new Set(await visibleWorkerIds(candidates.map((w) => w.userId)));
+  let filtered = candidates.filter((w) => visible.has(w.userId));
   if (filters.service) filtered = filtered.filter((w) => includesCI(w.servicesOffered, filters.service!));
   if (filters.language) filtered = filtered.filter((w) => includesCI(w.languagesSpoken, filters.language!));
   if (filters.highIntensityExperience) filtered = filtered.filter((w) => Array.isArray(w.highIntensitySkills) && w.highIntensitySkills.length > 0);
@@ -268,6 +280,7 @@ async function searchWorkers(
     return {
       kind: "SUPPORT_WORKER" as const,
       ...rest,
+      languages: Array.isArray(languagesSpoken) ? languagesSpoken.map(String) : [],
       ...maskLocation({ suburb: w.suburb, state: w.state, postcode, locationDisplay }),
       // Window 14 — the worker's name and rate display choices apply before a Connect exists.
       hourlyRate: rateDisplayMode == null || rateDisplayMode === "PUBLIC" ? w.hourlyRate : null,
@@ -281,6 +294,18 @@ async function searchWorkers(
     };
   }));
 
+  // Plan Manager demo radius: distance from the origin suburb centre to each worker's suburb centre.
+  const origin = filters.originSuburb || filters.originPostcode ? suburbCentre(filters.originSuburb, filters.originState, filters.originPostcode) : null;
+  if (origin) {
+    // Uses only the location the worker chose to show, so a hidden suburb is never revealed by its distance.
+    const withDistance = results.map((r) => {
+      const shown = r as { suburb?: string | null; state?: string | null };
+      const c = suburbCentre(shown.suburb, shown.state, null);
+      return { ...r, distanceKm: c ? Math.round(haversineKm(origin.lat, origin.lng, c.lat, c.lng) * 10) / 10 : null, suburbCentre: c };
+    });
+    const kept = filters.radiusKm ? withDistance.filter((r) => r.distanceKm == null || r.distanceKm <= filters.radiusKm!) : withDistance;
+    return [kept, kept.length];
+  }
   return [results, results.length];
 }
 
@@ -304,6 +329,7 @@ async function searchProviders(
       id: true, userId: true, businessName: true, businessDescription: true, logoUrl: true,
       ndisRegistered: true, coreServices: true, serviceAreas: true, stateCoverage: true,
       currentCapacityStatus: true, abilityToFillUrgentShifts: true,
+      languages: true, continuityModel: true, intakeProcess: true,
       averageRating: true, totalRatings: true, totalCompleted: true, totalCancelledByWorker: true,
       updatedAt: true,
       user: { select: { id: true, name: true, avatarUrl: true } },
@@ -334,6 +360,28 @@ async function searchProviders(
       fitSummary: participant ? computeProviderFitSummary(participant, p) : undefined,
     };
   }));
+
+  // Plan Manager demo radius for organisations: the nearest of the published service areas (suburb or postcode).
+  const origin = filters.originSuburb || filters.originPostcode ? suburbCentre(filters.originSuburb, filters.originState, filters.originPostcode) : null;
+  if (origin) {
+    const withDistance = results.map((r) => {
+      const states = jsonStringArray(r.stateCoverage);
+      let nearest: { distanceKm: number; centre: ReturnType<typeof suburbCentre> } | null = null;
+      for (const area of jsonStringArray(r.serviceAreas)) {
+        const postcode = /\b\d{4}\b/.exec(area)?.[0] ?? null;
+        const suburb = area.replace(/\b\d{4}\b/, "").split(",")[0].trim();
+        for (const state of states.length ? states : [filters.originState]) {
+          const c = suburbCentre(suburb, state, postcode);
+          if (!c) continue;
+          const distanceKm = Math.round(haversineKm(origin.lat, origin.lng, c.lat, c.lng) * 10) / 10;
+          if (!nearest || distanceKm < nearest.distanceKm) nearest = { distanceKm, centre: c };
+        }
+      }
+      return { ...r, distanceKm: nearest?.distanceKm ?? null, suburbCentre: nearest?.centre ?? null };
+    });
+    const kept = filters.radiusKm ? withDistance.filter((r) => r.distanceKm == null || r.distanceKm <= filters.radiusKm!) : withDistance;
+    return [kept, kept.length];
+  }
 
   return [results, results.length];
 }

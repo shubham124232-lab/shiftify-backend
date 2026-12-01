@@ -5,6 +5,7 @@
 import { prisma } from "../../lib/prisma";
 import { ConflictError, NotFoundError, ApiError } from "../../lib/errors";
 import { hasWorkerBasic } from "../subscriptions/subscription.service";
+import { assertWorkerChecksReady } from "../worker-checks/worker-checks.service";
 import type { ParticipantProfileInput  } from "../../validators/profile-participant.schema";
 import type { WorkerProfileInput       } from "../../validators/profile-worker.schema";
 import type { ProviderProfileInput     } from "../../validators/profile-provider.schema";
@@ -136,7 +137,16 @@ export async function upsertWorkerProfile(userId: string, data: WorkerProfileInp
   const existing  = await prisma.workerProfile.findUnique({ where: { userId } });
   const nextStep  = Math.max(existing?.profileStep ?? 0, incomingStep ?? 0);
 
+  // Worker Checks: publishing the profile or newly offering Available Now needs every advertised service cleared.
+  if ((profileData.isPubliclyListed === true && !existing?.isPubliclyListed) || (profileData.isAvailableNow === true && !existing?.isAvailableNow)) {
+    await assertWorkerChecksReady(userId);
+  }
+
   // Start/clear the 24h "Available Now" window whenever the toggle changes.
+  if (typeof profileData.smsShiftOptIn === "boolean" && profileData.smsShiftOptIn !== (existing?.smsShiftOptIn ?? false)) {
+    (profileData as Record<string, unknown>).smsShiftOptInAt = profileData.smsShiftOptIn ? new Date() : null;
+  }
+
   if ("isAvailableNow" in profileData) {
     if (profileData.isAvailableNow && !(await hasWorkerBasic(userId))) {
       throw new ApiError(
@@ -211,7 +221,20 @@ export async function upsertProviderProfile(userId: string, data: ProviderProfil
     }
   }
 
-  const profileFields = { ...fields, ...(abn !== undefined ? { abn } : {}) };
+  // A different legal entity needs its business checks again.
+  const nameChanged = typeof fields.businessName === "string" && !!existing && fields.businessName !== existing.businessName;
+  const abnChanged = abn !== undefined && !!existing && abn !== existing.abn;
+  const recheck = (nameChanged || abnChanged) && existing!.businessVerificationStatus !== "NOT_SUBMITTED"
+    ? { businessVerificationStatus: "NOT_SUBMITTED", businessVerificationReason: null, businessVerifiedAt: null, businessVerificationSubmittedAt: null }
+    : {};
+
+  const optInChanged = typeof data.smsShiftOptIn === "boolean" && data.smsShiftOptIn !== (existing?.smsShiftOptIn ?? false);
+  const profileFields = {
+    ...fields,
+    ...(abn !== undefined ? { abn } : {}),
+    ...recheck,
+    ...(optInChanged ? { smsShiftOptInAt: data.smsShiftOptIn ? new Date() : null } : {}),
+  };
 
   return prisma.providerProfile.upsert({
     where:  { userId },
