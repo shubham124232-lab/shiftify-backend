@@ -290,6 +290,10 @@ export const updateDraftJobSchema = z.object({
   safetyFlags:            z.record(z.string(), z.unknown()).optional(),
   emergencyContactName:   z.string().max(120).optional(),
   emergencyContactPhone:  phoneOptional,
+  // Participant demo wizard "Continue draft": the timing band follows the edited start (drafts only).
+  urgency:                UrgencyEnum.optional(),
+  participantPostedAs:    z.string().max(40).optional(),
+  durationType:           z.string().max(40).optional(),
 }).strict();
 
 // ─── Provider assigns a worker after being selected ──────────────────────────

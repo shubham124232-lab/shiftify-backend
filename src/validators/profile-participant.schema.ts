@@ -7,7 +7,8 @@ const participantProfileBaseSchema = z.object({
   preferredName:                z.string().max(80).optional(),
   ageGroup:                     z.enum(["CHILD", "ADULT", "SENIOR"]).optional(),
   gender:                       z.string().max(40).nullable().optional(),
-  participantType:              z.enum(["SELF", "PARENT", "GUARDIAN", "CARER", "NOMINEE"]).optional(),
+  // Participant demo "Acting as": Self or Authorised representative.
+  participantType:              z.enum(["SELF", "PARENT", "GUARDIAN", "CARER", "NOMINEE", "AUTHORISED_REPRESENTATIVE"]).optional(),
   suburb:                       z.string().max(100).optional(),
   postcode:                     z.string().max(10).optional(),
   state:                        z.string().max(10).optional(),
@@ -45,6 +46,7 @@ const participantProfileBaseSchema = z.object({
   communicationPreferences:     z.string().max(2000).optional(),
   supportGoal:                  z.string().max(1000).optional(),
   authorisingPersonName:        z.string().max(120).optional(),
+  privateNote:                  z.string().max(4000).optional(),
   // Declarations
   seekingPlanManager:           z.boolean().optional(),
   privacyPolicyAccepted:        z.boolean().optional(),

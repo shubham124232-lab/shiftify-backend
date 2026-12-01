@@ -451,6 +451,9 @@ model ParticipantProfile {
   state                         String?
   fullAddress                   String?
 
+  // Participant demo "Documents & notes": the participant's own private note, never shared.
+  privateNote                   String?
+
   // Step 2 — NDIS Details
   ndisNumber                 String?
   fundingManagementType      String? // SELF_MANAGED | PLAN_MANAGED | NDIA_MANAGED

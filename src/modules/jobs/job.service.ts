@@ -1899,7 +1899,7 @@ export async function updateDraftJob(
 
   const {
     scheduledStartAt, scheduledEndAt, recurrencePattern, applicationDeadlineAt,
-    selectedTasks, workerPreferences, safetyFlags, distribution, responsePreferences, ...rest
+    selectedTasks, workerPreferences, safetyFlags, distribution, responsePreferences, urgency, ...rest
   } = input;
   const json = (v: unknown) => v as Prisma.InputJsonValue;
   // A Book again copy stays blocked until its dates are edited; editing them clears that review item.
@@ -1915,6 +1915,8 @@ export async function updateDraftJob(
     where: { id: jobId },
     data: {
       ...rest,
+      // An open request keeps its timing type; only a draft's band follows its edited start.
+      ...(urgency && job!.status === "DRAFT" ? { urgency } : {}),
       ...(scheduledStartAt ? { scheduledStartAt: new Date(scheduledStartAt) } : {}),
       ...(scheduledEndAt ? { scheduledEndAt: new Date(scheduledEndAt) } : {}),
       ...(applicationDeadlineAt ? { applicationDeadlineAt: new Date(applicationDeadlineAt) } : {}),

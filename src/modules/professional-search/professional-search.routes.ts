@@ -6,11 +6,12 @@ import * as ctrl from "./professional-search.controller";
 
 const router = Router();
 
-// SC-F01-06 "Find directly" — Coordinator-only per the SC journey doc.
-router.use(requireAuth, requireRole("COORDINATOR"));
+// SC-F01-06 "Find directly". Participants may also search (Participant demo "Find Support" workers and Providers);
+// connecting and full profiles stay Coordinator-only.
+router.use(requireAuth);
 
-router.get ("/",         asyncHandler(ctrl.search));
-router.post("/connect",  asyncHandler(ctrl.connect));
-router.get ("/:userId",  asyncHandler(ctrl.getProfile));
+router.get ("/",         requireRole("COORDINATOR", "PARTICIPANT"), asyncHandler(ctrl.search));
+router.post("/connect",  requireRole("COORDINATOR"), asyncHandler(ctrl.connect));
+router.get ("/:userId",  requireRole("COORDINATOR"), asyncHandler(ctrl.getProfile));
 
 export default router;
