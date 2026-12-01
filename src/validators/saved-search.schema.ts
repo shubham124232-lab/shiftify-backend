@@ -11,6 +11,8 @@ export const savedSearchFiltersSchema = z.object({
   shiftType:   ShiftTypeEnum.optional(),
   fundingType: FundingTypeEnum.optional(),
   isRecurring: z.boolean().optional(),
+  // Support Worker demo "Save a search": distance from the base suburb.
+  radiusKm:    z.number().int().min(1).max(200).optional(),
 }).strict();
 
 export const createSavedSearchSchema = z.object({
