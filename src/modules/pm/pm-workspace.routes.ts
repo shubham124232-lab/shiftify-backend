@@ -18,6 +18,7 @@ const pm = requireRole("PLAN_MANAGER");
 
 // Participant cases
 router.get("/cases", pm, asyncHandler(async (req: Request, res: Response) => success(res, { cases: await svc.listCases(uid(req)) })));
+router.post("/cases/managed", pm, asyncHandler(async (req: Request, res: Response) => success(res, { case: await svc.createManagedCase(uid(req), body(req) as Parameters<typeof svc.createManagedCase>[1]) }, 201)));
 router.post("/cases/connect", pm, asyncHandler(async (req: Request, res: Response) => success(res, { case: await svc.connectParticipant(uid(req), String(body(req).email ?? ""), body(req) as svc.CaseInput) })));
 router.get("/cases/:participantId", pm, asyncHandler(async (req: Request, res: Response) => success(res, await svc.getCase(uid(req), req.params.participantId))));
 router.put("/cases/:participantId", pm, asyncHandler(async (req: Request, res: Response) => success(res, { case: await svc.saveCase(uid(req), req.params.participantId, body(req) as svc.CaseInput) })));

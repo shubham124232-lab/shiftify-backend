@@ -11,6 +11,7 @@ import { notify } from "../../lib/notify";
 import { authorityLapsed, nextAuthorityReview } from "../../lib/authority";
 import { NotFoundError, ForbiddenError, BadRequestError, ConflictError, ApiError } from "../../lib/errors";
 import { subscriptionGated } from "../subscriptions/subscription.service";
+import { createParticipant } from "../linking/linking.service";
 import { closeOpenRequest, FILLED_EXTERNALLY } from "../jobs/job.service";
 import {
   pmCaseDetailsSchema, PM_CASE_FILE_TYPES,
@@ -64,7 +65,7 @@ export async function listCases(pmUserId: string) {
     prisma.planManagerConnection.findMany({
       where: { planManagerUserId: pmUserId, status: { in: ["PENDING", "ACCEPTED"] } },
       orderBy: { updatedAt: "desc" },
-      include: { client: { select: { id: true, name: true, defaultSuburb: true } } },
+      include: { client: { select: { id: true, name: true, defaultSuburb: true, accountType: true, parentUserId: true } } },
     }),
     db.pmCase.findMany({ where: { planManagerUserId: pmUserId } }) as Promise<CaseRow[]>,
   ]);
@@ -92,6 +93,8 @@ export async function listCases(pmUserId: string) {
       fundingRoute: approved ? k?.fundingRoute ?? null : null,
       openReferrals: openBy.get(c.clientUserId) ?? 0,
       archived: !!k?.archivedAt,
+      // Plan Manager demo "Managed": an authorised case the Plan Manager added, with no participant account of its own.
+      managed: c.client.accountType === "MANAGED" && c.client.parentUserId === pmUserId,
       authorityReviewAt: k?.authorityReviewAt ?? null,
       authorityLapsed: !!k && authorityLapsed(k),
     };
@@ -145,6 +148,37 @@ export async function saveCase(pmUserId: string, participantUserId: string, inpu
   return saved;
 }
 
+/** Plan Manager demo "Add authorised case": a managed case recorded under explicit authority, with no participant
+ *  account needed. Needs active Basic. The case opens with all six permissions and an authority review date. */
+export async function createManagedCase(pmUserId: string, input: CaseInput & { authorityConfirmed?: boolean; consent?: boolean; ageGroup?: string; postcode?: string }) {
+  if (!(await subscriptionGated(pmUserId, "PLAN_MANAGER"))) {
+    throw new ApiError(403, "SUBSCRIPTION_REQUIRED", "Activate Basic to add participant cases. Existing cases and records stay available.");
+  }
+  const name = (input.preferredName ?? "").trim();
+  const suburb = (input.area ?? "").trim();
+  const postcode = (input.postcode ?? "").trim();
+  if (!name || !suburb) throw new BadRequestError("Enter the preferred name and suburb.");
+  if (!/^\d{4}$/.test(postcode)) throw new BadRequestError("Enter a four-digit postcode.");
+  if (!(input.authorisingPerson ?? "").trim()) throw new BadRequestError("Enter the authorising person.");
+  if (input.authorityConfirmed !== true) throw new BadRequestError("Confirm you have current, explicit authority for sourcing and the information recorded.");
+  if (input.consent !== true) throw new BadRequestError("Confirm the participant or authorised representative can review and withdraw access.");
+  const participantType = ({ Participant: "SELF", Nominee: "NOMINEE", Guardian: "GUARDIAN" } as Record<string, string>)[input.authorisingRole ?? ""] ?? "AUTHORISED_REPRESENTATIVE";
+  const created = await createParticipant({
+    parentUserId: pmUserId, name, preferredName: name, ageGroup: input.ageGroup === "Child / young person" ? "CHILD" : "ADULT",
+    suburb, postcode, participantType, authorisingPersonName: input.authorisingPerson?.trim(), fundingManagementType: "PLAN_MANAGED",
+  });
+  await prisma.planManagerConnection.create({ data: { planManagerUserId: pmUserId, clientUserId: created.id, initiatedBy: "PLAN_MANAGER", status: "ACCEPTED" } });
+  const all = [...PM_PERMISSIONS];
+  return db.pmCase.create({
+    data: {
+      planManagerUserId: pmUserId, participantUserId: created.id, preferredName: name, area: suburb, fundingRoute: input.fundingRoute?.trim() || "Plan-managed",
+      authorisingRole: input.authorisingRole?.trim() || null, authorisingPerson: input.authorisingPerson?.trim() || null, sourcingAuthority: true,
+      requestedPermissions: all, approvedPermissions: all, permissionStatus: "APPROVED", approvedAt: new Date(), authorityReviewAt: nextAuthorityReview(),
+      ...(input.details !== undefined ? { details: parse(pmCaseDetailsSchema, input.details) as Prisma.InputJsonValue } : {}),
+    },
+  });
+}
+
 /** "Add or connect": request a connection with an existing participant account by email, with the chosen permissions.
  *  Status stays Pending until the participant (or verified representative) approves. */
 export async function connectParticipant(pmUserId: string, email: string, input: CaseInput) {
@@ -170,7 +204,7 @@ export async function getCase(pmUserId: string, participantUserId: string) {
   const c = await caseFor(pmUserId, participantUserId);
   if (!c) throw new NotFoundError("Case not found");
   const approved = c.permissionStatus === "APPROVED" && !authorityLapsed(c);
-  const participant = await prisma.user.findUnique({ where: { id: participantUserId }, select: { id: true, name: true, defaultSuburb: true } });
+  const participant = await prisma.user.findUnique({ where: { id: participantUserId }, select: { id: true, name: true, defaultSuburb: true, accountType: true, parentUserId: true } });
   const referrals = approved ? await prisma.supportRequest.findMany({
     where: { postedByUserId: pmUserId, forParticipantUserId: participantUserId },
     orderBy: { createdAt: "desc" },
@@ -179,7 +213,8 @@ export async function getCase(pmUserId: string, participantUserId: string) {
   return {
     case: approved ? c : { ...c, notes: [], files: [], preferredName: null, fundingRoute: null, details: {} },
     fileTypes: PM_CASE_FILE_TYPES,
-    participant: { id: participant?.id, name: approved ? (c.preferredName || participant?.name) : initials(participant?.name ?? ""), suburb: c.area || participant?.defaultSuburb || null },
+    participant: { id: participant?.id, name: approved ? (c.preferredName || participant?.name) : initials(participant?.name ?? ""), suburb: c.area || participant?.defaultSuburb || null,
+      managed: participant?.accountType === "MANAGED" && participant?.parentUserId === pmUserId },
     referrals,
     permissionLabels: PM_PERMISSION_LABELS,
   };
