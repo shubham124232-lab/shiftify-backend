@@ -60,6 +60,9 @@ const workPreferencesSchema = z.object({
   shiftBoundaries:       z.array(z.string()).optional(),
   maxShiftHours:         z.number().min(1).max(24).optional(),
   supportComfort:        z.array(z.string()).optional(),
+  // Support Worker demo profile steps "Transport" and "Rates" (free text with no column of their own).
+  vehicleEvidence:       z.string().max(300).optional(),
+  otherRates:            z.string().max(300).optional(),
 });
 
 function applyWorkerRefinements<Shape extends z.ZodRawShape>(schema: z.ZodObject<Shape>) {
@@ -123,7 +126,7 @@ const workerProfileBaseSchema = z.object({
   listingHeadline:           z.string().max(140).optional(),
   nameDisplayMode:           z.enum(["FULL_NAME", "FIRST_NAME_INITIAL"]).optional(),
   rateDisplayMode:           z.enum(["PUBLIC", "AFTER_CONNECT", "HIDDEN"]).optional(),
-  contactPreference:         z.enum(["ALLOW_MESSAGES", "INVITATIONS_ONLY"]).optional(),
+  contactPreference:         z.enum(["ALLOW_MESSAGES", "INVITATIONS_ONLY", "ALLOW_INVITATIONS"]).optional(),
   visibleTo:                 z.enum(["ALL", "PARTICIPANTS", "COORDINATORS", "PROVIDERS", "PAUSED"]).optional(),
   locationDisplay:           z.enum(["SUBURB", "GENERAL_AREA"]).optional(),
   employmentDetails:         employmentDetailsSchema.optional(),
