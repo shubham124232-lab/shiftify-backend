@@ -73,30 +73,33 @@ export async function myReferrals(userId: string) {
   // Eligible referrer: an active subscribed Provider organisation, Support Coordinator or independent Support Worker on Basic
   // (Support Worker guide, 5 Nov 2026). Free-action, pay-as-you-go and Provider-managed accounts earn nothing.
   const now = new Date();
-  const sub = await prisma.userSubscription.findFirst({
-    where: {
-      userId, status: "ACTIVE", plan: { role: { in: ["PROVIDER", "COORDINATOR", "SUPPORT_WORKER"] }, isAddOn: false, amountAud: { gt: 0 } },
-      OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
-    },
-    orderBy: { activatedAt: "desc" },
-    include: { plan: { select: { key: true, name: true } } },
-  });
+  const [sub, code, pending, renewal] = await Promise.all([
+    prisma.userSubscription.findFirst({
+      where: {
+        userId, status: "ACTIVE", plan: { role: { in: ["PROVIDER", "COORDINATOR", "SUPPORT_WORKER"] }, isAddOn: false, amountAud: { gt: 0 } },
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      },
+      orderBy: { activatedAt: "desc" },
+      include: { plan: { select: { key: true, name: true } } },
+    }),
+    getOrCreateCode(userId),
+    prisma.referral.findMany({ where: { referrerUserId: userId, status: "PENDING" } }),
+    nextRenewalDate(userId),
+  ]);
   const eligible = !!sub;
-  const code = await getOrCreateCode(userId);
-
-  const pending = await prisma.referral.findMany({ where: { referrerUserId: userId, status: "PENDING" } });
-  for (const p of pending) await evaluate(p);
+  await Promise.all(pending.map((p) => evaluate(p)));
 
   const rows = await prisma.referral.findMany({ where: { referrerUserId: userId }, orderBy: { createdAt: "desc" }, take: 100 });
-  const people = await prisma.user.findMany({
-    where: { id: { in: rows.map((r) => r.referredUserId) } },
-    select: { id: true, name: true, emailVerified: true, phoneVerified: true, roles: { select: { role: true } } },
-  });
-  const byId = new Map(people.map((p) => [p.id, p]));
   const qualified = rows.filter((r) => r.status === "QUALIFIED").length;
-  const rewards = await syncReferralRewards(userId, qualified, eligible, REFERRAL_TARGET);
+  const [people, rewards] = await Promise.all([
+    prisma.user.findMany({
+      where: { id: { in: rows.map((r) => r.referredUserId) } },
+      select: { id: true, name: true, emailVerified: true, phoneVerified: true, roles: { select: { role: true } } },
+    }),
+    syncReferralRewards(userId, qualified, eligible, REFERRAL_TARGET),
+  ]);
+  const byId = new Map(people.map((p) => [p.id, p]));
   const nextFree = rewards.find((r) => r.status === "UNLOCKED") ?? null;
-  const renewal = await nextRenewalDate(userId);
   const annual = !!sub?.plan.key.endsWith("_ANNUAL");
 
   return {

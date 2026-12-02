@@ -23,9 +23,18 @@ function txLimit(name: string, devDefault: number): number | undefined {
 const txMaxWait = txLimit("PRISMA_TX_MAX_WAIT_MS", 10_000);
 const txTimeout = txLimit("PRISMA_TX_TIMEOUT_MS", 30_000);
 
+// A screen fires 6–12 queries at once. Prisma's default pool is (CPU cores × 2 + 1), which is tiny on small hosting,
+// so those queries queue one behind another. Use 10 connections unless DATABASE_URL already sets connection_limit.
+function pooledUrl(): string | undefined {
+  const url = process.env.DATABASE_URL;
+  if (!url || /[?&]connection_limit=/.test(url)) return undefined;
+  return url + (url.includes("?") ? "&" : "?") + "connection_limit=10";
+}
+
 export const prisma =
   global.__prisma ??
   new PrismaClient({
+    datasourceUrl: pooledUrl(),
     log: process.env.NODE_ENV === "development" ? ["query", "warn", "error"] : ["warn", "error"],
     ...(txMaxWait !== undefined || txTimeout !== undefined
       ? { transactionOptions: { ...(txMaxWait !== undefined ? { maxWait: txMaxWait } : {}), ...(txTimeout !== undefined ? { timeout: txTimeout } : {}) } }

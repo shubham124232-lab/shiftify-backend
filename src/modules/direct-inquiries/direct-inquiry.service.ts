@@ -70,6 +70,7 @@ async function withListingTitles<T extends { listingId: string | null }>(rows: T
 
 export async function listSentInquiries(userId: string) {
   const rows = await prisma.directInquiry.findMany({
+    relationLoadStrategy: "join",
     where: { senderUserId: userId },
     orderBy: { createdAt: "desc" },
     include: { recipient: { select: { id: true, name: true, avatarUrl: true } } },
@@ -79,6 +80,7 @@ export async function listSentInquiries(userId: string) {
 
 export async function listReceivedInquiries(userId: string) {
   const rows = await prisma.directInquiry.findMany({
+    relationLoadStrategy: "join",
     where: { recipientUserId: userId },
     orderBy: { createdAt: "desc" },
     include: { sender: { select: { id: true, name: true, avatarUrl: true } } },

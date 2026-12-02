@@ -66,7 +66,11 @@ export async function listLiveDashboardJobs(req: Request, res: Response): Promis
 export async function listMyJobs(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   const status = typeof req.query.status === "string" ? req.query.status : undefined;
-  const result = await svc.listMyJobs(req.user.id, role(req), status);
+  const limitN = Number(req.query.limit);
+  const page = Number.isInteger(limitN) && limitN > 0
+    ? { limit: Math.min(limitN, 100), offset: Math.max(0, Number.parseInt(String(req.query.offset ?? "0"), 10) || 0) }
+    : undefined;
+  const result = await svc.listMyJobs(req.user.id, role(req), status, page);
   success(res, result);
 }
 

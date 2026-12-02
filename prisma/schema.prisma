@@ -11,7 +11,8 @@
 //     Twilio/email later). Magic-link has been retired in favour of OTP.
 
 generator client {
-  provider = "prisma-client-js"
+  provider        = "prisma-client-js"
+  previewFeatures = ["relationJoins"]
 }
 
 datasource db {

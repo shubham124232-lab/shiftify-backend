@@ -529,7 +529,7 @@ export async function activateAddOn(userId: string, role: UserRole, planId: stri
 export interface BillingHistoryItem { kind: "PAYMENT" | "PLAN" | "SHIFT_PASS" | "FEATURED_SHIFT" | "PLATINUM_TILE" | "LISTING" | "DIRECT_CONNECT"; label: string; amountAud: number | null; at: string; detail: string }
 
 export async function getBillingHistory(userId: string): Promise<BillingHistoryItem[]> {
-  const [subs, passes, featured, tiles, listings, connects] = await Promise.all([
+  const [subs, passes, featured, tiles, listings, connects, payments] = await Promise.all([
     prisma.userSubscription.findMany({ where: { userId }, include: { plan: { select: { name: true, key: true } } }, orderBy: { activatedAt: "desc" }, take: 50 }),
     prisma.shiftPassPurchase.findMany({ where: { userId }, orderBy: { purchasedAt: "desc" }, take: 50 }),
     prisma.featuredShiftPurchase.findMany({ where: { purchasedByUserId: userId }, include: { job: { select: { title: true } } }, orderBy: { purchasedAt: "desc" }, take: 50 }),
@@ -537,8 +537,8 @@ export async function getBillingHistory(userId: string): Promise<BillingHistoryI
     prisma.providerListing.findMany({ where: { providerUserId: userId, standardPaidAt: { not: null } }, select: { title: true, standardPaidAt: true, isFeatured: true, featuredSince: true, listingExpiresAt: true }, orderBy: { standardPaidAt: "desc" }, take: 50 }),
     // Pricing V2 §9 — Direct Connect is charged only once the worker accepts.
     prisma.jobInvite.findMany({ where: { invitedByUserId: userId, status: "ACCEPTED", amountAud: { gt: 0 } }, include: { job: { select: { title: true } } }, orderBy: { respondedAt: "desc" }, take: 50 }),
+    listPayments(userId),
   ]);
-  const payments = await listPayments(userId);
   const SOURCE_LABEL: Record<string, string> = { REFERRAL: "Referral offer", SALES_CODE: "Sales code", REFERRAL_REWARD: "Refer & Earn free month" };
   const out: BillingHistoryItem[] = [
     ...payments.map((p: any) => ({

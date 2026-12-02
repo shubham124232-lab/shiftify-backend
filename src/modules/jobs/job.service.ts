@@ -1109,10 +1109,17 @@ export function participantStage(
   }
 }
 
-export async function listMyJobs(userId: string, activeRole: UserRole, status?: string) {
+// `page` is opt-in: callers that send no `limit` keep the original single list (newest 100) so aggregating screens
+// (calendar, reports, dashboards) are unchanged. Paged callers also get `total` and per-status `counts`.
+export async function listMyJobs(userId: string, activeRole: UserRole, status?: string, page?: { limit: number; offset: number }) {
   const where = await buildMyJobsWhere(userId, activeRole, status);
+  const countsPromise = page
+    ? buildMyJobsWhere(userId, activeRole).then((all) =>
+        prisma.supportRequest.groupBy({ by: ["status"], where: all as any, _count: { _all: true } }))
+    : null;
 
   const jobs = await prisma.supportRequest.findMany({
+    relationLoadStrategy: "join", // one SQL statement instead of one round trip per relation (Neon is ~0.5 s per trip)
     where:   where as any,
     select:  {
       ...JOB_SUMMARY_SELECT,
@@ -1127,9 +1134,11 @@ export async function listMyJobs(userId: string, activeRole: UserRole, status?: 
       assignedWorker:    { select: { name: true } },
       applications:   { where: { applicantUserId: userId }, select: { status: true }, take: 1 },
     },
-    orderBy: [{ scheduledStartAt: "desc" }],
-    take:    100,
+    orderBy: [{ scheduledStartAt: "desc" }, { id: "asc" }],
+    take:    page ? page.limit : 100,
+    ...(page ? { skip: page.offset } : {}),
   });
+  const statusCounts = countsPromise ? await countsPromise : null;
 
   // SC-M01 "Shortlisted" view — how many responses on each request the poster has shortlisted.
   // Independent of the poster-role lookup, so both round trips run together.
@@ -1142,7 +1151,10 @@ export async function listMyJobs(userId: string, activeRole: UserRole, status?: 
   const shortlistedByJob = new Map(shortlistRows.map((r) => [r.jobId, r._count._all]));
   // Provider feature guide — real slot counts, offer stages, owner and the demo status list for the poster's own requests.
   const staffing = await staffingSummaries(jobs.filter((j) => j.postedByUserId === userId));
+  const counts = statusCounts ? Object.fromEntries(statusCounts.map((r) => [r.status, r._count._all])) : undefined;
+  const total  = counts ? (status ? counts[status] ?? 0 : Object.values(counts).reduce((a, b) => a + b, 0)) : undefined;
   return {
+    ...(page ? { total, counts, hasMore: page.offset + jobs.length < (total ?? 0) } : {}),
     jobs: jobs.map(({ createdAt, totalHours, _count, postedBy, forParticipant, selectedApplicant, assignedWorker, applications, postedByUserId, responsibleAdminUserId: _owner, ...rest }) => {
       const mutuallyConfirmed = rest.workerConfirmedAt != null;
       const isPoster = postedByUserId === userId;
@@ -3545,17 +3557,24 @@ export async function listMessageThreads(
     sendersByJob.set(r.jobId, list);
   }
 
+  // Unread per thread in ONE grouped query (was one COUNT per thread — up to 100 round trips).
+  const unreadRows = withMessages.length
+    ? await prisma.$queryRaw<{ jobId: string; n: number }[]>`
+        SELECT m."jobId", COUNT(*)::int AS n
+        FROM "JobMessage" m
+        LEFT JOIN "JobMessageThreadState" s ON s."jobId" = m."jobId" AND s."userId" = ${userId}
+        WHERE m."jobId" IN (${Prisma.join(withMessages.map((j) => j.id))})
+          AND m."senderUserId" <> ${userId}
+          AND (s."lastReadAt" IS NULL OR m."createdAt" > s."lastReadAt")
+        GROUP BY m."jobId"`
+    : [];
+  const unreadByJob = new Map(unreadRows.map((r) => [r.jobId, r.n]));
+
   const threads = await Promise.all(
     withMessages.map(async ({ messages, messageThreadStates, createdAt, totalHours, postedByUserId, ...rest }) => {
       const state = messageThreadStates[0] ?? null;
       const [lastMessage] = messages;
-      const unreadCount = await prisma.jobMessage.count({
-        where: {
-          jobId:        rest.id,
-          senderUserId: { not: userId },
-          ...(state?.lastReadAt ? { createdAt: { gt: state.lastReadAt } } : {}),
-        },
-      });
+      const unreadCount = unreadByJob.get(rest.id) ?? 0;
       const posterLabel = posterRoles.get(postedByUserId + "|" + (rest.forParticipantUserId ?? ""));
       const counterpartRoleLabels = [...new Set((sendersByJob.get(rest.id) ?? []).map((u) =>
         u.id === postedByUserId && posterLabel ? posterLabel
