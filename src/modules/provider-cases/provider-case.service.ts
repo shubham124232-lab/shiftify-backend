@@ -40,7 +40,7 @@ export async function listCases(providerUserId: string, scope: Scope, q?: { stat
   const search = (q?.search ?? "").trim().toLowerCase();
   return rows
     .filter((c) => inScope(scope, c.branchId))
-    .filter((c) => (status ? (status === "OPEN" ? c.status !== "ARCHIVED" : c.status === status) : true))
+    .filter((c) => (status ? (status === "OPEN" ? c.status !== "ARCHIVED" : status === "ACTIVE_PENDING" ? c.status === "ACTIVE" || c.status === "PENDING" : c.status === status) : true))
     .filter((c) => !search || [c.name, c.service, c.suburb, branches.get(c.branchId ?? "")?.name ?? ""].some((v) => v.toLowerCase().includes(search)))
     .map((c) => view(c, branches));
 }
