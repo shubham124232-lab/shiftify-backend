@@ -2202,7 +2202,8 @@ export async function applyToJob(
 export async function listApplications(jobId: string, userId: string) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
-  if (job!.postedByUserId !== userId) throw new ForbiddenError("Only the poster can view applications");
+  // The participant a referral/coordinator request was posted for may also see its responses.
+  if (job!.postedByUserId !== userId && job!.forParticipantUserId !== userId) throw new ForbiddenError("Only the poster can view applications");
 
   return prisma.jobApplication.findMany({
     where:   { jobId },
