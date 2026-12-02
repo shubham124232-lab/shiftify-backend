@@ -10,6 +10,7 @@ export async function getNotifications(
     prisma.notification.findMany({
       where,
       orderBy: { createdAt: "desc" },
+      take: 50, // newest 50 — the bell and list never need the whole history
     }),
     prisma.notification.count({ where: { userId, read: false } }),
   ]);

@@ -19,12 +19,13 @@ async function assertPosterCanViewDocuments(jobId: string, appId: string, userId
     where: { id: appId },
     select: {
       jobId: true, applicantUserId: true, status: true,
-      job: { select: { postedByUserId: true, status: true, selectedApplicantUserId: true } },
+      job: { select: { postedByUserId: true, forParticipantUserId: true, status: true, selectedApplicantUserId: true } },
     },
   });
   if (!app || app.jobId !== jobId) throw new NotFoundError("Application not found");
-  if (app.job.postedByUserId !== userId) {
-    throw new ForbiddenError("Only the person who posted this request can open applicant documents.");
+  // The poster, and the participant the request was posted for (e.g. a Plan Manager or Coordinator referral), may check the documents.
+  if (app.job.postedByUserId !== userId && app.job.forParticipantUserId !== userId) {
+    throw new ForbiddenError("Only the person who posted this request, or the participant it is for, can open applicant documents.");
   }
 
   const selected = app.status === "SELECTED" || app.job.selectedApplicantUserId === app.applicantUserId;

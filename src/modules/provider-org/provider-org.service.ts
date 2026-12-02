@@ -324,6 +324,7 @@ export async function declineAdministratorInvitation(userId: string, administrat
 export async function listAdministrators(providerUserId: string) {
   await expireStaleInvites({ providerUserId });
   return prisma.providerAdministrator.findMany({
+    relationLoadStrategy: "join",
     where: { providerUserId, status: { not: "REVOKED" } },
     orderBy: { createdAt: "asc" },
     include: { user: { select: { id: true, name: true, email: true } }, branches: { select: { id: true, name: true } } },
