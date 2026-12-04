@@ -374,7 +374,8 @@ export async function sendMessage(req: Request, res: Response): Promise<void> {
 // GET /jobs/:id/messages
 export async function getMessages(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  const msgs = await svc.getMessages(req.params.id, req.user.id);
+  const withUser = typeof req.query.with === "string" && req.query.with ? req.query.with : undefined;
+  const msgs = await svc.getMessages(req.params.id, req.user.id, withUser);
   success(res, { messages: msgs });
 }
 

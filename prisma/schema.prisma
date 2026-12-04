@@ -1684,9 +1684,14 @@ model JobMessage {
   senderUserId String
   sender       User           @relation(fields: [senderUserId], references: [id])
   body         String
+  // The responder (applicant / selected / assigned worker) this message thread is with.
+  // A thread is the pair poster-side <-> one responder. NULL = legacy message that
+  // could not be matched to a pair; only the poster side can read those.
+  counterpartUserId String?
   createdAt    DateTime       @default(now())
 
   @@index([jobId, createdAt])
+  @@index([jobId, counterpartUserId, createdAt])
 }
 
 // Per-user read/archive state for a job's message thread — additive to

@@ -65,9 +65,13 @@ export async function countUnreadMessages(userId: string): Promise<number> {
     where: {
       senderUserId: { not: userId },
       job: { AND: [messagePartyWhere(userId), { id: { notIn: archivedIds } }] },
-      OR: [
-        { jobId: { notIn: [...archivedIds, ...readStates.map((s) => s.jobId)] } },
-        ...readStates.map((s) => ({ jobId: s.jobId, createdAt: { gt: s.lastReadAt as Date } })),
+      AND: [
+        // Pair threads: only messages this user may actually read.
+        { OR: [{ counterpartUserId: userId }, { job: { postedByUserId: userId } }, { job: { forParticipantUserId: userId } }] },
+        { OR: [
+          { jobId: { notIn: [...archivedIds, ...readStates.map((s) => s.jobId)] } },
+          ...readStates.map((s) => ({ jobId: s.jobId, createdAt: { gt: s.lastReadAt as Date } })),
+        ] },
       ],
     },
   });

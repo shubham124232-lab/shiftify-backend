@@ -311,6 +311,8 @@ export const assignWorkerSchema = z.object({
 
 export const sendMessageSchema = z.object({
   body: z.string().min(1).max(5000),
+  // Poster side only: which responder this message is for. Responders never send it.
+  counterpartUserId: z.string().min(1).optional(),
 }).strict();
 
 export const archiveThreadSchema = z.object({

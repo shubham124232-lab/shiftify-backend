@@ -3432,55 +3432,76 @@ export async function saveWorkerNote(jobId: string, workerId: string, input: Sav
 
 // ─── Messages ─────────────────────────────────────────────────────────────────
 
-export async function sendMessage(jobId: string, senderId: string, input: SendMessageInput) {
+// A thread is one pair: the poster side (poster / participant) and ONE responder
+// (applicant, selected provider or assigned worker). Responders only ever see their own pair.
+async function resolveMessageThread(jobId: string, userId: string, requested?: string) {
   const job = await prisma.supportRequest.findUnique({
     where:   { id: jobId },
     include: { applications: { select: { applicantUserId: true } } },
   });
   requireJob(job, jobId);
-  const isParty =
-    job!.postedByUserId          === senderId ||
-    job!.forParticipantUserId    === senderId ||
-    job!.selectedApplicantUserId === senderId ||
-    job!.assignedWorkerUserId    === senderId ||
-    job!.applications.some((a) => a.applicantUserId === senderId);
-  if (!isParty) throw new ForbiddenError("You don't have access to this job's messages.");
-  await assertCoordinatorJobPermission(job!, senderId, "canMessage");
+  const responders = new Set<string>([
+    ...job!.applications.map((a) => a.applicantUserId),
+    ...(job!.selectedApplicantUserId ? [job!.selectedApplicantUserId] : []),
+    ...(job!.assignedWorkerUserId ? [job!.assignedWorkerUserId] : []),
+  ]);
+  const posterSide = job!.postedByUserId === userId || job!.forParticipantUserId === userId;
+  if (posterSide) {
+    if (requested && !responders.has(requested)) {
+      throw new BadRequestError("That person is not a responder on this request.");
+    }
+    const sole = responders.size === 1 ? [...responders][0] : undefined;
+    return { job: job!, posterSide, counterpartUserId: requested ?? job!.selectedApplicantUserId ?? sole ?? undefined };
+  }
+  if (!responders.has(userId)) throw new ForbiddenError("You don't have access to this job's messages.");
+  return { job: job!, posterSide, counterpartUserId: userId };
+}
+
+export async function sendMessage(jobId: string, senderId: string, input: SendMessageInput) {
+  const { job, counterpartUserId } = await resolveMessageThread(jobId, senderId, input.counterpartUserId);
+  if (!counterpartUserId) {
+    throw new BadRequestError("Choose which responder this message is for (counterpartUserId).");
+  }
+  await assertCoordinatorJobPermission(job, senderId, "canMessage");
 
   // SW doc Window 44 — a party who blocked messages from this sender stops
   // the message before it's created, not just hidden from their own view.
-  const partyIds = [
-    job!.postedByUserId, job!.forParticipantUserId, job!.selectedApplicantUserId, job!.assignedWorkerUserId,
-    ...job!.applications.map((a) => a.applicantUserId),
-  ].filter((id): id is string => !!id);
+  // Only the two sides of THIS thread are checked, not every applicant.
+  const partyIds = [job.postedByUserId, job.forParticipantUserId, counterpartUserId]
+    .filter((id): id is string => !!id);
   if (await isBlockedFromMessaging(senderId, partyIds)) {
     throw new ForbiddenError("You can't message this conversation — a participant has blocked you.");
   }
 
   return prisma.jobMessage.create({
-    data: { jobId, senderUserId: senderId, body: input.body },
+    data: { jobId, senderUserId: senderId, body: input.body, counterpartUserId },
     include: { sender: { select: { id: true, name: true, avatarUrl: true } } },
   });
 }
 
-export async function getMessages(jobId: string, userId: string) {
-  const job = await prisma.supportRequest.findUnique({
-    where:   { id: jobId },
-    include: { applications: { select: { applicantUserId: true } } },
-  });
-  requireJob(job, jobId);
-  const isParty =
-    job!.postedByUserId          === userId ||
-    job!.forParticipantUserId    === userId ||
-    job!.selectedApplicantUserId === userId ||
-    job!.assignedWorkerUserId    === userId ||
-    job!.applications.some((a) => a.applicantUserId === userId);
-  if (!isParty) throw new ForbiddenError("You don't have access to this job's messages.");
+export async function getMessages(jobId: string, userId: string, withUserId?: string) {
+  const { counterpartUserId, posterSide } = await resolveMessageThread(jobId, userId, withUserId);
+  // Poster side with no single responder picked sees its own conversations side by side
+  // (each message carries counterpartUserId). A responder is always limited to their own pair.
+  const where = !posterSide || counterpartUserId
+    ? { jobId, counterpartUserId }
+    : { jobId };
   return prisma.jobMessage.findMany({
-    where:   { jobId },
+    where,
     orderBy: { createdAt: "asc" },
     include: { sender: { select: { id: true, name: true, avatarUrl: true } } },
   });
+}
+
+// Messages a user may see: the poster side sees every pair on its job; anyone else only their own pair.
+function visibleMessageWhere(userId: string) {
+  return {
+    OR: [
+      { counterpartUserId: userId },
+      { job: { postedByUserId: userId } },
+      { job: { forParticipantUserId: userId } },
+    ],
+  };
 }
 
 // ─── Message thread state (unread / archive) ───────────────────────────────────
@@ -3524,6 +3545,7 @@ export async function listMessageThreads(
       ...JOB_SUMMARY_SELECT,
       postedByUserId: true,
       messages: {
+        where:   visibleMessageWhere(userId),
         orderBy: { createdAt: "desc" },
         take:    1,
         include: { sender: { select: { id: true, name: true } } },
@@ -3546,7 +3568,7 @@ export async function listMessageThreads(
   // SC-MS01 — who is on the other side of each thread (poster role, or Support worker / Provider for responders).
   const senderRows = withMessages.length
     ? await prisma.jobMessage.findMany({
-        where: { jobId: { in: withMessages.map((j) => j.id) }, senderUserId: { not: userId } },
+        where: { jobId: { in: withMessages.map((j) => j.id) }, senderUserId: { not: userId }, ...visibleMessageWhere(userId) },
         distinct: ["jobId", "senderUserId"],
         select: { jobId: true, senderUserId: true, sender: { select: { roles: { select: { role: true } } } } },
       })
@@ -3563,9 +3585,11 @@ export async function listMessageThreads(
     ? await prisma.$queryRaw<{ jobId: string; n: number }[]>`
         SELECT m."jobId", COUNT(*)::int AS n
         FROM "JobMessage" m
+        JOIN "SupportRequest" sr ON sr."id" = m."jobId"
         LEFT JOIN "JobMessageThreadState" s ON s."jobId" = m."jobId" AND s."userId" = ${userId}
         WHERE m."jobId" IN (${Prisma.join(withMessages.map((j) => j.id))})
           AND m."senderUserId" <> ${userId}
+          AND (m."counterpartUserId" = ${userId} OR sr."postedByUserId" = ${userId} OR sr."forParticipantUserId" = ${userId})
           AND (s."lastReadAt" IS NULL OR m."createdAt" > s."lastReadAt")
         GROUP BY m."jobId"`
     : [];
