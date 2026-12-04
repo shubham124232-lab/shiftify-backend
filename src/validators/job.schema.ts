@@ -148,7 +148,7 @@ export const jobFiltersSchema = z.object({
   // Urgency
   urgency:          UrgencyEnum.optional(),
   // Status
-  status:           z.enum(["DRAFT","OPEN","ASSIGNED","IN_PROGRESS","COMPLETED","CONFIRMED","CANCELLED"]).optional(),
+  status:           z.enum(["DRAFT","OPEN","OFFERED","ASSIGNED","IN_PROGRESS","COMPLETED","CONFIRMED","CANCELLED"]).optional(),
   // New spec filters
   shiftType:        ShiftTypeEnum.optional(),
   fundingType:      FundingTypeEnum.optional(),
@@ -209,8 +209,12 @@ export const liveDashboardFiltersSchema = z.object({
 // ─── Application (structured proposal) ───────────────────────────────────────
 
 export const applyJobSchema = z.object({
-  // Short legacy note still supported
-  note:               z.string().max(1000).optional(),
+  // Part A: optional note on "Respond with details" (max 500). The click itself is the acknowledgement.
+  note:               z.string().max(500).optional(),
+
+  // Part A: "Respond with details" proposal, all optional. Empty body = respond on the posted terms.
+  proposedStartAt:    z.string().datetime({ offset: true }).optional(),
+  proposedEndAt:      z.string().datetime({ offset: true }).optional(),
 
   // Step 1: Availability confirmation
   // YES_EXACT | YES_ADJUSTED | PARTIAL | DISCUSS | UNAVAILABLE
@@ -227,6 +231,19 @@ export const applyJobSchema = z.object({
   // Structured confirmations blob (suitability checkboxes, docs visibility, etc.)
   applicationData:    z.record(z.string(), z.unknown()).optional(),
 }).strict();
+
+// Booking flow v3 Part C: optional final terms on an offer (defaults to the response, then the posted terms).
+export const offerTermsSchema = z.object({
+  offerRate:    z.number().min(0).max(9999).optional(),
+  offerStartAt: z.string().datetime({ offset: true }).optional(),
+  offerEndAt:   z.string().datetime({ offset: true }).optional(),
+});
+
+// Booking flow v3 Part F: "Raise a concern" on a confirmed Provider booking.
+export const raiseConcernSchema = z.object({
+  category: z.enum(["WORKER", "TIMING", "SAFETY", "OTHER"]),
+  message:  z.string().trim().min(1).max(1000),
+});
 
 // ─── Cancel ──────────────────────────────────────────────────────────────────
 // SW doc Window 35 — structured cancellation reason + replacement-notify choice.

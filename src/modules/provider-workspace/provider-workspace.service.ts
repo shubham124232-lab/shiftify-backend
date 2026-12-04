@@ -193,7 +193,7 @@ export async function confirmedStarts(userId: string) {
       select: { status: true, updatedAt: true, job: { select: JOB_CARD } },
     }),
     prisma.supportRequest.findMany({
-      where: { selectedApplicantUserId: userId, status: "ASSIGNED" },
+      where: { selectedApplicantUserId: userId, status: { in: ["OFFERED", "ASSIGNED"] } },
       orderBy: { scheduledStartAt: "asc" },
       take: 50,
       select: { ...JOB_CARD, selectedAt: true, workerConfirmedAt: true, assignedWorker: { select: { name: true } } },
@@ -250,7 +250,7 @@ export async function offersAndAssignments(userId: string) {
     }),
     // A worker/provider picked on one of this Provider's own requests who has not accepted yet.
     prisma.supportRequest.findMany({
-      where: { postedByUserId: userId, status: "ASSIGNED", workerConfirmedAt: null, selectedApplicantUserId: { not: null } },
+      where: { postedByUserId: userId, status: "OFFERED", selectedApplicantUserId: { not: null } },
       orderBy: { scheduledStartAt: "asc" },
       take: 50,
       select: { id: true, title: true, suburb: true, scheduledStartAt: true, urgency: true, selectedAt: true, selectedApplicant: { select: { name: true } } },

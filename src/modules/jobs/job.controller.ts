@@ -10,6 +10,8 @@ import {
   jobFiltersSchema,
   liveDashboardFiltersSchema,
   applyJobSchema,
+  offerTermsSchema,
+  raiseConcernSchema,
   cancelJobSchema,
   createReplacementSchema,
   assignWorkerSchema,
@@ -212,8 +214,13 @@ export async function applyToJob(req: Request, res: Response): Promise<void> {
 // GET /jobs/:id/applications
 export async function listApplications(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  const apps = await svc.listApplications(req.params.id, req.user.id);
-  success(res, { applications: apps });
+  const q = req.query as Record<string, string | undefined>;
+  const num = (v: string | undefined) => (v !== undefined && Number.isFinite(Number(v)) ? Number(v) : undefined);
+  const role = q.role === "SUPPORT_WORKER" || q.role === "PROVIDER" ? q.role : undefined;
+  const availability = q.availability === "FULL" || q.availability === "PARTIAL" ? q.availability : undefined;
+  const sort = (["best", "rating", "rate", "newest"] as const).find((x) => x === q.sort);
+  const result = await svc.listApplications(req.params.id, req.user.id, { page: num(q.page), pageSize: num(q.pageSize), role, availability, sort });
+  success(res, result);
 }
 
 // GET /jobs/:id/applications/:appId/documents  (poster only)
@@ -231,7 +238,7 @@ export async function viewApplicantDocument(req: Request, res: Response): Promis
 // PATCH /jobs/:id/applications/:appId/select
 export async function selectApplicant(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  const job = await svc.selectApplicant(req.params.id, req.params.appId, req.user.id);
+  const job = await svc.selectApplicant(req.params.id, req.params.appId, req.user.id, parse(offerTermsSchema, req.body ?? {}));
   success(res, { job });
 }
 
@@ -480,7 +487,7 @@ export async function sendDirectOffer(req: Request, res: Response): Promise<void
   if (!req.user) throw new UnauthorizedError();
   const userId = typeof req.body?.userId === "string" ? req.body.userId : "";
   if (!userId) throw new BadRequestError("Choose who to send the offer to.");
-  success(res, { job: await svc.sendDirectOffer(req.params.id, req.user.id, req.activeRole as UserRole, userId) });
+  success(res, { job: await svc.sendDirectOffer(req.params.id, req.user.id, req.activeRole as UserRole, userId, parse(offerTermsSchema, req.body ?? {})) });
 }
 
 // PATCH /jobs/:id/undo-offer — 10-second guarded Undo for the poster.
@@ -505,4 +512,11 @@ export async function declineOffer(req: Request, res: Response): Promise<void> {
 export async function listMyOffers(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   success(res, { offers: await svc.listMyOffers(req.user.id) });
+}
+
+// POST /jobs/:id/concerns — Booking flow v3 Part F.
+export async function raiseConcern(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const data = parse(raiseConcernSchema, req.body);
+  success(res, await svc.raiseConcern(req.params.id, req.user.id, data), 201);
 }

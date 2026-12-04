@@ -52,6 +52,7 @@ export const JOB_URGENCY = ["RAPID", "URGENT", "LAST_MINUTE", "ROUTINE"] as cons
 export const JOB_STATUSES = [
   "DRAFT",
   "OPEN",
+  "OFFERED",
   "ASSIGNED",
   "IN_PROGRESS",
   "COMPLETED",

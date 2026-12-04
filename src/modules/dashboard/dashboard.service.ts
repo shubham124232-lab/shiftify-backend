@@ -180,7 +180,7 @@ async function workerDashboard(userId: string) {
     shortlistedApplications: allApplications
       .filter((a) =>
         (a.status === "SHORTLISTED" && a.job.status === "OPEN")
-        || (a.status === "SELECTED" && a.job.status === "ASSIGNED" && !a.job.workerConfirmedAt))
+        || (a.status === "SELECTED" && a.job.status === "OFFERED"))
       .map((a) => ({ applicationId: a.id, status: a.status, job: a.job })),
     matchedJobs,
     availableNow: {
@@ -220,14 +220,14 @@ async function participantDashboard(userId: string) {
     prisma.supportRequest.findMany({ where: { OR: pOR, status: "COMPLETED" }, select: JOB_SUMMARY, orderBy: { completedAt: "desc" }, take: 5 }),
     prisma.supportRequest.count({ where: { OR: pOR, status: "COMPLETED" } }),
     prisma.supportRequest.count({ where: { OR: pOR, status: "DRAFT" } }),
-    prisma.supportRequest.count({ where: { OR: pOR, isRecurring: true, status: { in: ["OPEN", "ASSIGNED", "IN_PROGRESS"] } } }),
+    prisma.supportRequest.count({ where: { OR: pOR, isRecurring: true, status: { in: ["OPEN", "OFFERED", "ASSIGNED", "IN_PROGRESS"] } } }),
     prisma.supportRequest.count({ where: { OR: pOR, urgency: "RAPID", status: "OPEN" } }),
     prisma.supportRequest.count({ where: { OR: pOR, status: "CONFIRMED" } }),
     countUnreadMessages(userId),
     prisma.notification.count({ where: { userId, read: false } }),
     prisma.jobApplication.count({
       where: {
-        job: { OR: [{ forParticipantUserId: userId }, { postedByUserId: userId }], status: { in: ["OPEN", "ASSIGNED"] } },
+        job: { OR: [{ forParticipantUserId: userId }, { postedByUserId: userId }], status: { in: ["OPEN", "OFFERED", "ASSIGNED"] } },
         status: { in: ["INTERESTED", "SHORTLISTED"] },
       },
     }),
@@ -280,7 +280,7 @@ async function coordinatorDashboard(userId: string) {
     prisma.jobApplication.count({ where: { job: { postedByUserId: userId, status: "OPEN" }, status: "INTERESTED" } }),
     prisma.supportRequest.count({ where: { postedByUserId: userId, status: "CONFIRMED" } }),
     prisma.jobApplication.findMany({
-      where: { job: { postedByUserId: userId, status: { in: ["OPEN", "ASSIGNED"] } }, status: { in: ["INTERESTED", "SHORTLISTED"] } },
+      where: { job: { postedByUserId: userId, status: { in: ["OPEN", "OFFERED", "ASSIGNED"] } }, status: { in: ["INTERESTED", "SHORTLISTED"] } },
       orderBy: { createdAt: "desc" },
       take: 5,
       select: {
@@ -459,7 +459,7 @@ async function providerDashboard(userId: string) {
   ].sort((a, b) => b.at.getTime() - a.at.getTime()).slice(0, 6);
 
   // 3-step flow (18 Nov 2026): offers sent to this Provider that it still has to accept (choosing an employee).
-  const offersToAnswer = await prisma.supportRequest.count({ where: { selectedApplicantUserId: userId, status: "ASSIGNED", workerConfirmedAt: null } });
+  const offersToAnswer = await prisma.supportRequest.count({ where: { selectedApplicantUserId: userId, status: "OFFERED" } });
 
   // PR-D03 — insurance (30 days) and Home and Living listing (14 days) expiries needing attention.
   const soon = new Date(now.getTime() + 30 * 86400000);
@@ -590,6 +590,7 @@ async function adminDashboard() {
   const activeStatuses: JobStatus[] = [
   "OPEN",
   "DRAFT",
+  "OFFERED",
   "ASSIGNED",
   "IN_PROGRESS",
 ];

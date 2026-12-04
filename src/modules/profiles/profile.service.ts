@@ -3,7 +3,8 @@
 // profileStep is advanced only forward — Math.max(existing, submitted).
 
 import { prisma } from "../../lib/prisma";
-import { ConflictError, NotFoundError, ApiError } from "../../lib/errors";
+import { ConflictError, NotFoundError, ApiError, BadRequestError } from "../../lib/errors";
+import { isJobCategory } from "../../lib/provider-categories";
 import { hasWorkerBasic } from "../subscriptions/subscription.service";
 import { assertWorkerChecksReady } from "../worker-checks/worker-checks.service";
 import type { ParticipantProfileInput  } from "../../validators/profile-participant.schema";
@@ -205,10 +206,19 @@ export async function upsertWorkerProfile(userId: string, data: WorkerProfileInp
 // ─── Provider ────────────────────────────────────────────────────────────────
 
 export async function upsertProviderProfile(userId: string, data: ProviderProfileInput) {
-  const { profileStep: incomingStep, abn: rawAbn, ...raw } = data;
+  const { profileStep: incomingStep, abn: rawAbn, registrationDeclaration, ...raw } = data;
   const fields = datesToDates(raw as Record<string, unknown>, [
     "publicLiabilityExpiryDate", "professionalIndemnityExpiryDate", "workersCompExpiryDate",
   ]);
+  // Part B: registration supports / expiry are self-declared. Saving them needs the tick; the time is recorded.
+  if (data.registeredSupports !== undefined || data.registrationExpiryDate !== undefined) {
+    if (registrationDeclaration !== true) {
+      throw new BadRequestError("Tick the declaration to confirm this registration information is accurate and current.");
+    }
+    (fields as Record<string, unknown>).registeredSupports = (data.registeredSupports ?? []).filter(isJobCategory);
+    (fields as Record<string, unknown>).registrationExpiryDate = data.registrationExpiryDate ? new Date(data.registrationExpiryDate) : null;
+    (fields as Record<string, unknown>).registrationDeclaredAt = new Date();
+  }
 
   const existing = await prisma.providerProfile.findUnique({ where: { userId } });
   const nextStep  = Math.max(existing?.profileStep ?? 0, incomingStep ?? 0);

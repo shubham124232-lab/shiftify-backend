@@ -154,6 +154,15 @@ async function ensureWorker(): Promise<Actor> {
   return a;
 }
 
+async function makeWorker(tag: string): Promise<Actor> {
+  const a = (await register("SUPPORT_WORKER", tag))!;
+  await verifyPhone(a, tag);
+  await workerProfile(a, tag);
+  await submitRequiredDocs(a, "SUPPORT_WORKER", tag);
+  await activate(a, tag, "WORKER_BASIC", "SUPPORT_WORKER");
+  return a;
+}
+
 function jobBody(title: string) {
   const start = new Date(Date.now() + 72 * 3600 * 1000); // Routine: starts more than 48h ahead
   const end = new Date(Date.now() + 73 * 3600 * 1000);
@@ -406,6 +415,72 @@ const sections: Record<string, () => Promise<void>> = {
     const rr = await req("POST", `/jobs/${jid}/apply`, { note: "gate", applicationData: { connectAcknowledgement: true } }, g.token);
     report(rr.status === 403 && errCode(rr) === "SUBSCRIPTION_REQUIRED",
       "unsubscribed worker blocked (SUBSCRIPTION_REQUIRED)", `status=${rr.status} code=${errCode(rr)}`);
+  },
+
+  // Booking flow v3 cases reachable without a Provider account. Not covered here (need a Provider profile,
+  // a timed job or the cron): NDIA rule (3), Provider accept with no worker (6), assign and swap (7),
+  // reminder cron (8), concern (10), the RESPONSES_USE_FREE_ACTIONS flag (12), dual-role path (13).
+  async booking() {
+    const p = await ensureParticipant();
+    const w = await ensureWorker();
+    const w2 = await makeWorker("work2");
+
+    // Case 1: empty-body respond on the posted terms.
+    const jbody = jobBody("Booking responses");
+    const jr = await req("POST", "/jobs", jbody, p.token);
+    const jid = (data(jr).job ?? data(jr)).id as string;
+    const ar = await req("POST", `/jobs/${jid}/apply`, {}, w.token);
+    const app1 = data(ar).application ?? data(ar);
+    report(ar.status === 201 && app1?.applicationData?.responseType === "POSTED_TERMS",
+      "empty-body respond uses posted terms (SW)", `status=${ar.status} body=${JSON.stringify(ar.body).slice(0, 160)}`);
+
+    // Case 2: details with shorter hours -> PARTIAL for a Support Worker.
+    const start = Date.parse(jbody.scheduledStartAt);
+    const end = Date.parse(jbody.scheduledEndAt);
+    const pr = await req("POST", `/jobs/${jid}/apply`, {
+      note: "Can do the core hours", proposedRate: 52,
+      proposedStartAt: new Date(start + 10 * 60000).toISOString(), proposedEndAt: new Date(end - 10 * 60000).toISOString(),
+    }, w2.token);
+    const app2 = data(pr).application ?? data(pr);
+    report(pr.status === 201 && app2?.applicationData?.availability === "PARTIAL" && app2?.applicationData?.responseType === "WITH_DETAILS",
+      "SW details with shorter hours is PARTIAL", `status=${pr.status} body=${JSON.stringify(pr.body).slice(0, 160)}`);
+
+    // Case 9: message privacy. A message to worker 1's pair is not visible to worker 2.
+    const secret = `pair-only-${SUF}`;
+    const msg = await req("POST", `/jobs/${jid}/messages`, { body: secret, counterpartUserId: w.id }, p.token);
+    report(msg.status === 201, "poster messages one responder's pair", `status=${msg.status} ${JSON.stringify(msg.body).slice(0, 160)}`);
+    const w2Msgs = await req("GET", `/jobs/${jid}/messages`, undefined, w2.token);
+    const w2List: any[] = data(w2Msgs).messages ?? data(w2Msgs) ?? [];
+    report(!JSON.stringify(w2List).includes(secret), "applicant B can't read applicant A's thread", `status=${w2Msgs.status}`);
+
+    // Case 11: paged, counted response list.
+    const list = await req("GET", `/jobs/${jid}/applications?page=1&pageSize=1`, undefined, p.token);
+    const d = data(list);
+    report(list.status === 200 && d.total === 2 && (d.applications ?? []).length === 1 && d.pageSize === 1,
+      "response list paginates with total", `status=${list.status} total=${d.total}`);
+
+    // Cases 4 and 5 on a second job: offer carries final terms, accept copies them, undo returns to OPEN.
+    const jr2 = await req("POST", "/jobs", jobBody("Booking offer terms"), p.token);
+    const jid2 = (data(jr2).job ?? data(jr2)).id as string;
+    const a2 = await req("POST", `/jobs/${jid2}/apply`, {}, w.token);
+    const appId2 = (data(a2).application ?? data(a2)).id as string;
+    const sendOffer = await req("PATCH", `/jobs/${jid2}/applications/${appId2}/select`,
+      { offerRate: 60, offerStartAt: new Date(start).toISOString(), offerEndAt: new Date(start + 2 * 3600000).toISOString() }, p.token);
+    report(sendOffer.status === 200 && (data(sendOffer).job ?? data(sendOffer)).status === "OFFERED",
+      "send offer sets OFFERED with final terms", `status=${sendOffer.status} ${JSON.stringify(sendOffer.body).slice(0, 160)}`);
+
+    const undo = await req("PATCH", `/jobs/${jid2}/undo-offer`, { appId: appId2 }, p.token);
+    const afterUndo = await req("GET", `/jobs/${jid2}`, undefined, p.token);
+    report(undo.status === 200 && (data(afterUndo).job ?? data(afterUndo)).status === "OPEN",
+      "undo offer returns request to OPEN", `undo=${undo.status} after=${(data(afterUndo).job ?? data(afterUndo)).status}`);
+
+    await req("PATCH", `/jobs/${jid2}/applications/${appId2}/select`,
+      { offerRate: 60, offerStartAt: new Date(start).toISOString(), offerEndAt: new Date(start + 2 * 3600000).toISOString() }, p.token);
+    const accept = await req("PATCH", `/jobs/${jid2}/confirm-assignment`, {}, w.token);
+    const after = await req("GET", `/jobs/${jid2}`, undefined, p.token);
+    const booked = data(after).job ?? data(after);
+    report(accept.status === 200 && booked.status === "ASSIGNED" && Number(booked.totalHours) === 2 && Number(booked.budgetPerHour) === 60,
+      "accept copies offer hours and rate to the booking", `status=${accept.status} booking=${booked?.status} hours=${booked?.totalHours} rate=${booked?.budgetPerHour}`);
   },
 };
 

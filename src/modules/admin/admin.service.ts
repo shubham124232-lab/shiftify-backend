@@ -336,7 +336,7 @@ export async function getPlatformStats() {
     prisma.user.count({ where: { status: "PENDING" } }),
     prisma.user.count({ where: { status: "SUSPENDED" } }),
     prisma.supportRequest.count({
-      where: { status: { in: ["OPEN", "ASSIGNED", "IN_PROGRESS"] } },
+      where: { status: { in: ["OPEN", "OFFERED", "ASSIGNED", "IN_PROGRESS"] } },
     }),
     prisma.supportRequest.count({
       where: { status: "CONFIRMED", updatedAt: { gte: todayStart } },
@@ -772,7 +772,7 @@ export async function getPlatformReports() {
   ] = await Promise.all([
     prisma.user.count({ where: { createdAt: { gte: thirtyDaysAgo } } }),
     prisma.user.count({ where: { createdAt: { gte: sevenDaysAgo } } }),
-    prisma.supportRequest.count({ where: { status: { in: ["OPEN", "ASSIGNED", "IN_PROGRESS"] } } }),
+    prisma.supportRequest.count({ where: { status: { in: ["OPEN", "OFFERED", "ASSIGNED", "IN_PROGRESS"] } } }),
     prisma.supportRequest.count({ where: { status: "OPEN", urgency: "RAPID" } }),
     prisma.invoice.count({ where: { sentAt: { gte: thirtyDaysAgo } } }),
     prisma.planManagerConnection.count(),

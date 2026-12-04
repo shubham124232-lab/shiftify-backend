@@ -111,6 +111,8 @@ export function displayStatusOf(job: SummaryJob, now = new Date()): StaffingSumm
     case "CANCELLED": return "Cancelled";
     case "COMPLETED": case "CONFIRMED": return "Filled";
     case "IN_PROGRESS": return "Confirmed";
+    case "OFFERED":
+      return job.scheduledStartAt <= now ? "Expired" : "Live";
     case "ASSIGNED":
       if (job.workerConfirmedAt) return "Confirmed";
       return job.scheduledStartAt <= now ? "Expired" : "Live";

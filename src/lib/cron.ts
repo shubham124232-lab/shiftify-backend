@@ -4,7 +4,7 @@
 import { prisma } from "./prisma";
 import { notify } from "./notify";
 import type { Prisma, UserRole } from "@prisma/client";
-import { publishJob, expireStaleOffers } from "../modules/jobs/job.service";
+import { publishJob, expireStaleOffers, remindUnassignedProviderBookings } from "../modules/jobs/job.service";
 import { hasWorkerBasic } from "../modules/subscriptions/subscription.service";
 import { runMockRenewals } from "../modules/subscriptions/billing-offers.service";
 
@@ -371,6 +371,8 @@ export function startCronJobs(): void {
   setInterval(() => void closeUnfilledFastRequests(), 10 * 60 * 1000);
   void expireOffers();
   setInterval(() => void expireOffers(), 5 * 60 * 1000);
+  // Part D: reminders while a confirmed Provider booking has no worker (every 5 minutes).
+  setInterval(() => void remindUnassignedProviderBookings(), 5 * 60 * 1000);
   void processMockRenewals();
   setInterval(() => void processMockRenewals(), HOUR_MS);
   console.log("[cron] Background jobs started (guest expiry + available-now clear + featured-shift/listing expiry: every 1h)");

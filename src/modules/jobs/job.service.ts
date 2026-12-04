@@ -12,10 +12,10 @@ import { notify } from "../../lib/notify";
 import { canAccessMarketplace, missingRequiredDocs } from "../../middleware/marketplace.middleware";
 import { assertEngagementReady, assertWorkerChecksReady } from "../worker-checks/worker-checks.service";
 import { authorityLapsed } from "../../lib/authority";
-import { assertProviderVerified } from "../provider-verification/provider-verification.service";
+import { assertProviderVerified, assertNdiaEligible, ndiaEligibility, NDIA_RULE_FUNDING_TYPES } from "../provider-verification/provider-verification.service";
 import {
   subscriptionGated, getActiveBasePlanKey, hasUnconsumedShiftPass, consumeShiftPass,
-  introductoryActionsUsed, incrementIntroductoryActions, INTRODUCTORY_ACTION_LIMIT, hasActiveAddOn,
+  introductoryActionsUsed, incrementIntroductoryActions, INTRODUCTORY_ACTION_LIMIT, hasActiveAddOn, RESPONSES_USE_FREE_ACTIONS,
 } from "../subscriptions/subscription.service";
 import { computeApplicationScore, EXPERIENCE_LEVEL_RANK } from "./job-scoring";
 import {
@@ -1100,6 +1100,7 @@ export function participantStage(
   switch (job.status) {
     case "DRAFT": return "Draft";
     case "OPEN": return applications > 0 ? "Responses received" : "Open";
+    case "OFFERED": return "Offer sent";
     case "ASSIGNED": return job.workerConfirmedAt ? "Confirmed" : "Offer sent";
     case "IN_PROGRESS": return "In progress";
     case "COMPLETED": return "Completion reported";
@@ -1354,10 +1355,23 @@ export async function getJob(jobId: string, userId: string, activeRole: UserRole
   const posterPhone = sharesPhone && connectedToPoster && userId !== job!.postedByUserId && job!.status !== "CANCELLED"
     ? (await prisma.user.findUnique({ where: { id: job!.postedByUserId }, select: { phone: true } }))?.phone ?? null
     : null;
+  // Part C: the final terms the poster sent to this viewer, shown on the accept panel.
+  const myOffer = await prisma.jobApplication.findUnique({ where: { jobId_applicantUserId: { jobId, applicantUserId: userId } }, select: { applicationData: true } });
+  const myOfferTerms = (myOffer?.applicationData as { offerTerms?: unknown } | null)?.offerTerms ?? null;
+  // Part B: a Provider sees whether it can respond to this request, and why not, instead of a failing click.
+  let ndiaEligible: { eligible: boolean; reason: string | null } | null = null;
+  if (activeRole === "PROVIDER") {
+    const profile = await prisma.providerProfile.findUnique({
+      where: { userId }, select: { ndisRegistered: true, registeredSupports: true, registrationExpiryDate: true },
+    });
+    ndiaEligible = ndiaEligibility(profile, job!);
+  }
   return {
     ...detail,
     posterPhone,
     staffing,
+    ndiaEligible,
+    myOfferTerms,
     // Worker side of the Provider offer flow: PENDING (accept now) or CONFIRMED. ACCEPTED only exists on legacy offers.
     myOfferStage: ownOffer && isProviderStaffing(job!) ? (job!.status === "OPEN" ? offerStage(ownOffer) : offerStage(ownOffer) === "CONFIRMED" ? "CONFIRMED" : null) : null,
     // Offer response deadline (timing-band window, capped at the shift start) while an offer is waiting.
@@ -1411,7 +1425,7 @@ async function attributeCancellation(
   cancellerUserId: string,
   cancellerRole: UserRole,
 ): Promise<void> {
-  if (!["ASSIGNED", "IN_PROGRESS"].includes(job.status)) return;
+  if (!["OFFERED", "ASSIGNED", "IN_PROGRESS"].includes(job.status)) return;
   const workerSide = cancellerRole === "SUPPORT_WORKER" || cancellerRole === "PROVIDER";
   const field = workerSide ? "totalCancelledByWorker" : "totalCancelledByClient";
   const targetUserId = workerSide
@@ -1590,7 +1604,7 @@ export async function declineAssignment(jobId: string, userId: string) {
   if (job!.selectedApplicantUserId !== userId) {
     throw new ForbiddenError("Only the selected worker/provider can decline this assignment");
   }
-  if (job!.status !== "ASSIGNED" || job!.workerConfirmedAt) {
+  if (job!.status !== "OFFERED") {
     throw new BadRequestError("This assignment can no longer be declined.");
   }
 
@@ -1905,6 +1919,11 @@ export async function getJobActivity(jobId: string, userId: string) {
     if (at) events.push({ type, at, name });
   };
   add("CREATED", job.createdAt);
+  // Part D: each worker assignment or swap on the booking (stored on the booked response).
+  const booked = await prisma.jobApplication.findFirst({ where: { jobId, status: "SELECTED" }, select: { applicationData: true } });
+  for (const c of ((booked?.applicationData as { workerChanges?: { at: string; toName: string | null; fromName: string | null }[] } | null)?.workerChanges ?? [])) {
+    add(c.fromName ? "WORKER_CHANGED" : "WORKER_ASSIGNED", new Date(c.at), c.toName);
+  }
   for (const invite of job.jobInvites) add("INVITED", invite.createdAt, invite.invitedUser.name);
   for (const application of job.applications) add("RESPONSE_RECEIVED", application.createdAt, application.applicant.name);
   add("OFFER_SENT", job.selectedAt, job.selectedApplicant?.name ?? null);
@@ -1980,15 +1999,7 @@ export async function applyToJob(
     throw new ForbiddenError("Only workers and providers can apply to jobs");
   }
 
-  // SW v3.0 Connect Window 1 — one explicit acknowledgement is required before connecting.
-  if (input.applicationData?.connectAcknowledgement !== true) {
-    throw new ApiError(
-      400,
-      "ACKNOWLEDGEMENT_REQUIRED",
-      "Please confirm you have reviewed this request and are available and able to meet the stated requirements before connecting.",
-    );
-  }
-
+  // Part A: the Respond click is the acknowledgement, so the server records it (no client tick required).
   const arrival = input.applicationData?.earliestArrivalAt;
   if (arrival !== undefined && arrival !== null && arrival !== "") {
     if (typeof arrival !== "string" || !(new Date(arrival).getTime() > Date.now())) {
@@ -2005,19 +2016,10 @@ export async function applyToJob(
   if (activeRole === "SUPPORT_WORKER") await assertWorkerChecksReady(applicantId, jobId);
   if (activeRole === "PROVIDER") await assertProviderVerified(applicantId);
 
-  // Provider PR-OA03 / Journey 18 — an unregistered Provider is excluded from NDIA-managed work.
+  // Booking flow v3 Part B: NDIA-managed / mixed / to-discuss work needs a self-declared registration for the support.
   if (activeRole === "PROVIDER") {
-    const [target, profile] = await Promise.all([
-      prisma.supportRequest.findUnique({ where: { id: jobId }, select: { fundingType: true } }),
-      prisma.providerProfile.findUnique({ where: { userId: applicantId }, select: { ndisRegistered: true } }),
-    ]);
-    if (target?.fundingType === "NDIA_MANAGED" && !profile?.ndisRegistered) {
-      throw new ApiError(
-        403,
-        "NOT_ELIGIBLE",
-        "This request is NDIA-managed, which needs a verified NDIS Registered Provider. Unregistered Providers can respond to plan-managed and self-managed work.",
-      );
-    }
+    const target = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { fundingType: true, category: true, scheduledEndAt: true } });
+    if (target) await assertNdiaEligible(applicantId, target);
   }
 
   // Subscription gate (#51/#52) — workers need an active plan row; a Provider with none uses the introductory actions,
@@ -2045,7 +2047,7 @@ export async function applyToJob(
   // the first Connect to it was already counted.
   const priorConnect = (await prisma.jobApplication.count({ where: { jobId, applicantUserId: applicantId } })) > 0;
   const freeTier = activeRole === "PROVIDER" ? (!applicantPlanKey || applicantPlanKey.endsWith("_FREE")) : !!applicantPlanKey?.endsWith("_FREE");
-  if (!invitedToJob && !priorConnect && freeTier) {
+  if (RESPONSES_USE_FREE_ACTIONS && !invitedToJob && !priorConnect && freeTier) {
     const introUsed = await introductoryActionsUsed(applicantId, activeRole);
     if (introUsed >= INTRODUCTORY_ACTION_LIMIT) {
       if (!(await hasUnconsumedShiftPass(applicantId, activeRole))) {
@@ -2125,31 +2127,40 @@ export async function applyToJob(
     job!.budgetPerHour != null ? Number(job!.budgetPerHour) : null,
   );
 
-  // Provider journey PR-RP03 — a nominated internal worker/team must be a current,
-  // active member of this Provider organisation with their documents submitted.
-  // Names are re-read from the DB so the poster only ever sees verified nominees.
-  let applicationData = input.applicationData;
-  const rawNominees = applicationData?.nominatedWorkerUserIds;
-  if (activeRole === "PROVIDER" && rawNominees !== undefined) {
-    if (!Array.isArray(rawNominees) || rawNominees.length > 20 || rawNominees.some((v) => typeof v !== "string")) {
-      throw new BadRequestError("Nominated workers must be a list of worker IDs.");
+  // Part A: the Provider nominated-workers block is removed from Respond. Any nominee field sent is ignored;
+  // the Provider assigns a worker after the offer is accepted (Part D).
+  const applicationData: Record<string, unknown> = { ...(input.applicationData ?? {}) };
+  if (activeRole === "PROVIDER") {
+    delete applicationData.nominatedWorkerUserIds;
+    delete applicationData.nominatedWorkers;
+  }
+  // Part A: "Respond with details" validation. Proposed times must fall on the request date (unless recurring),
+  // end after start, and are given as a pair.
+  const hasDetails = input.note !== undefined || input.proposedRate !== undefined
+    || input.proposedStartAt !== undefined || input.proposedEndAt !== undefined;
+  const responseType = hasDetails ? "WITH_DETAILS" : "POSTED_TERMS";
+  let availability: "FULL" | "PARTIAL" = "FULL";
+  if (input.proposedStartAt !== undefined || input.proposedEndAt !== undefined) {
+    if (input.proposedStartAt === undefined || input.proposedEndAt === undefined) {
+      throw new BadRequestError("Give both a start and an end time for your proposed hours.");
     }
-    const nomineeIds = [...new Set(rawNominees as string[])];
-    const nominees = await prisma.user.findMany({
-      where:  { id: { in: nomineeIds }, parentUserId: applicantId, status: "ACTIVE", roles: { some: { role: "SUPPORT_WORKER" } } },
-      select: { id: true, name: true },
-    });
-    if (nominees.length !== nomineeIds.length) {
-      throw new ForbiddenError("Every nominated worker must be an active member of your organisation.");
-    }
-    for (const nominee of nominees) {
-      const missingDocs = await missingRequiredDocs(nominee.id, "SUPPORT_WORKER");
-      if (missingDocs.length > 0) {
-        throw new ForbiddenError(`${nominee.name} can't be nominated until their documents are submitted: ${missingDocs.join("; ")}`);
+    const pStart = new Date(input.proposedStartAt);
+    const pEnd   = new Date(input.proposedEndAt);
+    if (!(pEnd.getTime() > pStart.getTime())) throw new BadRequestError("The proposed end time must be after the start time.");
+    if (!job!.isRecurring) {
+      const dayOf = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: "Australia/Sydney", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+      if (dayOf(pStart) !== dayOf(job!.scheduledStartAt) || dayOf(pEnd) !== dayOf(job!.scheduledStartAt)) {
+        throw new BadRequestError("Proposed hours must fall on the day of the request.");
       }
     }
-    applicationData = { ...applicationData, nominatedWorkerUserIds: nomineeIds, nominatedWorkers: nominees };
+    // A Support Worker whose hours don't cover the whole posted window is a partial response. Providers always cover it.
+    if (activeRole === "SUPPORT_WORKER" && (pStart > job!.scheduledStartAt || pEnd < job!.scheduledEndAt)) availability = "PARTIAL";
+    applicationData.proposedStartAt = pStart.toISOString();
+    applicationData.proposedEndAt   = pEnd.toISOString();
   }
+  applicationData.connectAcknowledgement = true;
+  applicationData.responseType = responseType;
+  applicationData.availability = availability;
 
   const applicationPayload = {
     status:           "INTERESTED" as const,
@@ -2158,7 +2169,7 @@ export async function applyToJob(
     rateResponse:     input.rateResponse ?? null,
     proposedRate:     input.proposedRate ?? null,
     introduction:     input.introduction ?? null,
-    applicationData:  (applicationData ?? undefined) as any,
+    applicationData:  applicationData as Prisma.InputJsonValue,
     score,
   };
 
@@ -2178,7 +2189,7 @@ export async function applyToJob(
         },
       });
 
-  if (isNewConnect && !priorConnect && !invitedToJob && applicantPlanKey?.endsWith("_FREE")) {
+  if (RESPONSES_USE_FREE_ACTIONS && isNewConnect && !priorConnect && !invitedToJob && applicantPlanKey?.endsWith("_FREE")) {
     if (shiftPassToConsume) {
       await consumeShiftPass(applicantId, activeRole, jobId);
     } else {
@@ -2199,16 +2210,29 @@ export async function applyToJob(
 
 // ─── List applications ────────────────────────────────────────────────────────
 
-export async function listApplications(jobId: string, userId: string) {
+export type ListApplicationsQuery = {
+  page?: number; pageSize?: number; role?: "SUPPORT_WORKER" | "PROVIDER"; availability?: "FULL" | "PARTIAL";
+  sort?: "best" | "rating" | "rate" | "newest";
+};
+
+/** Part G: best-match points on top of today's score. Only ranking and the single "Best match" badge use these. */
+const BEST_MATCH_POINTS = { service: 10, coverage: 5, funding: 10, fullAvailability: 5, verifiedRegistration: 5 } as const;
+
+export async function listApplications(jobId: string, userId: string, query: ListApplicationsQuery = {}) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
   // The participant a referral/coordinator request was posted for may also see its responses.
   if (job!.postedByUserId !== userId && job!.forParticipantUserId !== userId) throw new ForbiddenError("Only the poster can view applications");
 
-  return prisma.jobApplication.findMany({
-    where:   { jobId },
-    orderBy: { score: "desc" },
-    take:    5,
+  const pageSize = Math.min(Math.max(query.pageSize ?? 20, 1), 50);
+  const page = Math.max(query.page ?? 1, 1);
+  const sort = query.sort ?? "best";
+  const where: Prisma.JobApplicationWhereInput = { jobId };
+  if (query.role) where.applicantRole = query.role;
+  if (query.availability) where.applicationData = { path: ["availability"], equals: query.availability };
+
+  const rows = await prisma.jobApplication.findMany({
+    where,
     include: {
       applicant: {
         select: {
@@ -2218,12 +2242,83 @@ export async function listApplications(jobId: string, userId: string) {
             select: { rating: true, totalReviews: true, hourlyRate: true, servicesOffered: true, experienceLevel: true, suburb: true, state: true, travelRadiusKm: true },
           },
           providerProfile: {
-            select: { averageRating: true, totalRatings: true, coreServices: true, businessName: true },
+            select: {
+              averageRating: true, totalRatings: true, coreServices: true, businessName: true,
+              ndisRegistered: true, ndisProviderNumber: true, registeredSupports: true, registrationExpiryDate: true, registrationDeclaredAt: true,
+            },
           },
         },
       },
     },
   });
+
+  // Completed jobs per Provider, for the Provider summary.
+  const providerIds = rows.filter((r) => r.applicantRole === "PROVIDER").map((r) => r.applicantUserId);
+  const completed = providerIds.length
+    ? await prisma.supportRequest.groupBy({ by: ["selectedApplicantUserId"], where: { selectedApplicantUserId: { in: providerIds }, status: { in: ["COMPLETED", "CONFIRMED"] } }, _count: { _all: true } })
+    : [];
+  const completedByProvider = new Map(completed.map((c) => [c.selectedApplicantUserId, c._count._all]));
+
+  const category = job!.category;
+  const scored = rows.map((row) => {
+    const ad = (row.applicationData ?? {}) as Record<string, unknown>;
+    const isProvider = row.applicantRole === "PROVIDER";
+    const pp = row.applicant.providerProfile;
+    const wp = row.applicant.workerProfile;
+    const eligibility = isProvider ? ndiaEligibility(pp ?? null, job!) : { eligible: true, reason: null };
+    const services = (isProvider ? pp?.coreServices : wp?.servicesOffered) as unknown;
+    const serviceMatch = Array.isArray(services) && services.some((x) => typeof x === "string" && x.toUpperCase().replace(/[\s&/-]+/g, "_") === category);
+    const coverage = !isProvider && !!wp?.suburb && wp.suburb.toLowerCase() === job!.suburb.toLowerCase();
+    const fundingMatch = isProvider && eligibility.eligible && (NDIA_RULE_FUNDING_TYPES as readonly string[]).includes(job!.fundingType ?? "");
+    const bestPoints =
+      (serviceMatch ? BEST_MATCH_POINTS.service : 0)
+      + (coverage ? BEST_MATCH_POINTS.coverage : 0)
+      + (fundingMatch ? BEST_MATCH_POINTS.funding : 0)
+      + (ad.availability === "FULL" ? BEST_MATCH_POINTS.fullAvailability : 0)
+      + (isProvider && pp?.ndisRegistered && pp.registrationDeclaredAt ? BEST_MATCH_POINTS.verifiedRegistration : 0);
+    const rating = isProvider ? (pp?.averageRating ?? null) : (wp?.rating ?? null);
+    const rate = row.proposedRate != null ? Number(row.proposedRate) : null;
+    const { providerProfile: _pp, ...applicantRest } = row.applicant;
+    const providerSummary = isProvider && pp ? {
+      label: "Self-declared" as const,
+      businessName: pp.businessName ?? null,
+      logoUrl: row.applicant.avatarUrl ?? null,
+      ndisRegistered: pp.ndisRegistered,
+      ndisProviderNumber: pp.ndisProviderNumber ?? null,
+      registeredSupports: pp.registeredSupports ?? null,
+      registrationExpiryDate: pp.registrationExpiryDate ?? null,
+      rating,
+      completedJobs: completedByProvider.get(row.applicantUserId) ?? 0,
+    } : null;
+    return {
+      ...row,
+      applicant: { ...applicantRest, ...(isProvider ? { providerSummary } : {}) },
+      responseType: typeof ad.responseType === "string" ? ad.responseType : "POSTED_TERMS",
+      availability: ad.availability === "PARTIAL" ? "PARTIAL" : "FULL",
+      proposedStartAt: typeof ad.proposedStartAt === "string" ? ad.proposedStartAt : null,
+      proposedEndAt: typeof ad.proposedEndAt === "string" ? ad.proposedEndAt : null,
+      ndiaEligible: eligibility.eligible,
+      bestScore: row.score + bestPoints,
+      rating,
+      rate,
+      bestMatch: false,
+    };
+  });
+
+  const byBest = (a: typeof scored[number], b: typeof scored[number]) => b.bestScore - a.bestScore;
+  // Best sort leaves out withdrawn and ineligible responses.
+  const ranked = sort === "best"
+    ? scored.filter((r) => r.status !== "WITHDRAWN" && r.ndiaEligible).sort(byBest)
+    : [...scored].sort((a, b) => {
+        if (sort === "rating") return (b.rating ?? -1) - (a.rating ?? -1);
+        if (sort === "rate") return (a.rate ?? Number.MAX_SAFE_INTEGER) - (b.rate ?? Number.MAX_SAFE_INTEGER);
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      });
+  if (sort === "best" && ranked.length) ranked[0].bestMatch = true;
+
+  const total = ranked.length;
+  const items = ranked.slice((page - 1) * pageSize, page * pageSize);
+  return { applications: items, total, page, pageSize };
 }
 
 // ─── Participant-granted coordinator permissions (SC-C03 / SC-PT04) ──────────
@@ -2247,7 +2342,32 @@ async function assertCoordinatorJobPermission(
 
 // ─── Select applicant ─────────────────────────────────────────────────────────
 
-export async function selectApplicant(jobId: string, appId: string, posterId: string) {
+type OfferTermsInput = { offerRate?: number; offerStartAt?: string; offerEndAt?: string };
+type OfferTerms = { rate: number | null; startAt: string; endAt: string; hours: number };
+
+/** Final terms stored on a response by Part C (applicationData.offerTerms). */
+function offerTermsOf(app: { applicationData: unknown } | null | undefined): OfferTerms | null {
+  const t = (app?.applicationData as { offerTerms?: OfferTerms } | null | undefined)?.offerTerms;
+  return t && typeof t.startAt === "string" && typeof t.endAt === "string" ? t : null;
+}
+
+/** Offer terms default to the response's proposed hours and rate, then the posted terms. */
+function resolveOfferTerms(
+  job: { scheduledStartAt: Date; scheduledEndAt: Date; budgetPerHour: unknown },
+  app: { proposedRate: unknown; applicationData: unknown },
+  input: OfferTermsInput,
+): OfferTerms {
+  const ad = (app.applicationData ?? {}) as Record<string, unknown>;
+  const startAt = new Date(input.offerStartAt ?? (typeof ad.proposedStartAt === "string" ? ad.proposedStartAt : job.scheduledStartAt));
+  const endAt   = new Date(input.offerEndAt ?? (typeof ad.proposedEndAt === "string" ? ad.proposedEndAt : job.scheduledEndAt));
+  if (Number.isNaN(startAt.getTime()) || Number.isNaN(endAt.getTime())) throw new BadRequestError("The offer times aren't valid.");
+  if (endAt.getTime() <= startAt.getTime()) throw new BadRequestError("The offer end time must be after the start time.");
+  const rate = input.offerRate ?? (app.proposedRate != null ? Number(app.proposedRate) : (job.budgetPerHour != null ? Number(job.budgetPerHour) : null));
+  const hours = Math.round(((endAt.getTime() - startAt.getTime()) / 3600000) * 100) / 100;
+  return { rate, startAt: startAt.toISOString(), endAt: endAt.toISOString(), hours };
+}
+
+export async function selectApplicant(jobId: string, appId: string, posterId: string, terms: OfferTermsInput = {}) {
   const job = await prisma.supportRequest.findUnique({
     where: { id: jobId }, include: { applications: true },
   });
@@ -2265,7 +2385,18 @@ export async function selectApplicant(jobId: string, appId: string, posterId: st
   // Provider staffing request: "Send offer" only — the worker accepts, then the Provider confirms (confirmProviderOffer).
   if (isProviderStaffing(job!)) return sendProviderOffer(job!, app);
 
+  if (app.applicantRole === "PROVIDER") await assertNdiaEligible(app.applicantUserId, job!);
   await assertNotDoNotInvite(posterId, app.applicantUserId, job!.forParticipantUserId);
+
+  // Part C: the offer carries final terms. Hours that differ from the posted window get the clash check.
+  const offerTerms = resolveOfferTerms(job!, app, terms);
+  const offerStart = new Date(offerTerms.startAt);
+  const offerEnd = new Date(offerTerms.endAt);
+  if (offerStart.getTime() !== job!.scheduledStartAt.getTime() || offerEnd.getTime() !== job!.scheduledEndAt.getTime()) {
+    if (app.applicantRole === "SUPPORT_WORKER") {
+      await assertWorkerFreeAndEligible(app.applicantUserId, "SUPPORT_WORKER", { ...job!, scheduledStartAt: offerStart, scheduledEndAt: offerEnd }, "The worker");
+    }
+  }
 
   // Same switch-controlled check as the confirm steps: an individual worker needs current checks and a review.
   if (app.applicantRole === "SUPPORT_WORKER") await assertEngagementReady(posterId, app.applicantUserId, jobId);
@@ -2275,11 +2406,14 @@ export async function selectApplicant(jobId: string, appId: string, posterId: st
   // so the poster can offer to someone else if this offer is declined or expires.
   if (job!.scheduledStartAt <= new Date()) throw new BadRequestError("This request has started. Update the schedule before sending an offer.");
   await prisma.$transaction([
-    prisma.jobApplication.update({ where: { id: appId }, data: { status: "SELECTED" } }),
+    prisma.jobApplication.update({
+      where: { id: appId },
+      data:  { status: "SELECTED", applicationData: { ...((app.applicationData ?? {}) as Record<string, unknown>), offerTerms } as Prisma.InputJsonValue },
+    }),
     prisma.supportRequest.update({
       where: { id: jobId },
       data: {
-        status:                  "ASSIGNED",
+        status:                  "OFFERED",
         selectedApplicantUserId: app.applicantUserId,
         selectedAt:              new Date(),
         assignedWorkerUserId:    null,
@@ -2288,7 +2422,7 @@ export async function selectApplicant(jobId: string, appId: string, posterId: st
     }),
   ]);
 
-  const deadline = offerDeadline(new Date(), job!.scheduledStartAt);
+  const deadline = offerDeadline(new Date(), offerStart);
   void notify.sendPushNotification(
     app.applicantUserId,
     "You've received an offer",
@@ -2550,19 +2684,26 @@ export async function assignWorker(
 ) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
-  if (job!.selectedApplicantUserId !== providerId) {
-    throw new ForbiddenError("Only the selected provider can assign a worker");
+  // Part D: the selected Provider or one of its Provider Administrators can assign or swap the worker.
+  const providerOrgId = job!.selectedApplicantUserId;
+  if (!providerOrgId) throw new ForbiddenError("Only the selected provider can assign a worker");
+  if (providerId !== providerOrgId) {
+    const admin = await prisma.providerAdministrator.count({ where: { providerUserId: providerOrgId, userId: providerId, status: "ACTIVE" } });
+    if (admin === 0) throw new ForbiddenError("Only the selected provider can assign a worker");
   }
-  if (!["ASSIGNED"].includes(job!.status)) {
-    throw new BadRequestError("You can only assign a worker after you've been selected for this job.");
+  if (job!.status !== "ASSIGNED" || !job!.workerConfirmedAt) {
+    throw new BadRequestError("You can assign a worker once the booking is confirmed.");
   }
+  // Part D: swaps are allowed until the shift starts.
+  if (job!.scheduledStartAt <= new Date()) throw new BadRequestError("This shift has already started, so the worker can't be changed.");
+  if (job!.assignedWorkerUserId === input.workerUserId) throw new BadRequestError("That worker is already assigned to this booking.");
 
   const worker = await prisma.user.findUnique({
     where: { id: input.workerUserId },
     include: { roles: true },
   });
   if (!worker) throw new NotFoundError("Worker not found");
-  if (worker.parentUserId !== providerId) {
+  if (worker.parentUserId !== providerOrgId) {
     throw new ForbiddenError("That worker does not belong to your provider account");
   }
   if (!worker.roles.some((r) => r.role === "SUPPORT_WORKER")) {
@@ -2578,20 +2719,43 @@ export async function assignWorker(
       `This worker can't be assigned until their documents are submitted: ${missingDocs.join("; ")}`,
     );
   }
+  // Part D: the same clash, eligibility and engagement checks as acceptance, against the booked hours.
+  await assertWorkerFreeAndEligible(worker.id, "SUPPORT_WORKER", job!, worker.name);
+  await assertEngagementReady(providerOrgId, worker.id, jobId);
 
-  const updated = await prisma.supportRequest.update({
-    where: { id: jobId },
-    data:  { assignedWorkerUserId: input.workerUserId },
-    select: JOB_WRITE_SELECT,
+  const previousWorkerId = job!.assignedWorkerUserId;
+  const previousWorker = previousWorkerId ? await prisma.user.findUnique({ where: { id: previousWorkerId }, select: { name: true } }) : null;
+  const bookedApp = await prisma.jobApplication.findUnique({ where: { jobId_applicantUserId: { jobId, applicantUserId: providerOrgId } }, select: { id: true, applicationData: true } });
+  const changes = Array.isArray((bookedApp?.applicationData as { workerChanges?: unknown } | null)?.workerChanges)
+    ? ((bookedApp!.applicationData as { workerChanges: unknown[] }).workerChanges) : [];
+  const changeRecord = { at: new Date().toISOString(), byUserId: providerId, fromUserId: previousWorkerId, toUserId: worker.id, toName: worker.name, fromName: previousWorker?.name ?? null };
+
+  const updated = await prisma.$transaction(async (tx) => {
+    if (bookedApp) {
+      await tx.jobApplication.update({
+        where: { id: bookedApp.id },
+        data:  { applicationData: { ...((bookedApp.applicationData ?? {}) as Record<string, unknown>), workerChanges: [...changes, changeRecord] } as Prisma.InputJsonValue },
+      });
+    }
+    return tx.supportRequest.update({
+      where: { id: jobId },
+      data:  { assignedWorkerUserId: input.workerUserId },
+      select: JOB_WRITE_SELECT,
+    });
   });
 
-  void notify.sendPushNotification(
-    input.workerUserId,
-    "You have been assigned to a job",
-    `You've been assigned to "${job!.title}"`,
-    { jobId },
-    "JOB_ASSIGNED",
-  );
+  // Part D notifications: the removed worker, the new worker, the participant and the authorised Support Coordinator.
+  const firstName = worker.name.trim().split(/\s+/)[0];
+  if (previousWorkerId && previousWorkerId !== worker.id) {
+    void notify.sendPushNotification(previousWorkerId, "Shift assignment changed", `You're no longer assigned to "${job!.title}".`, { jobId }, "JOB_ASSIGNMENT_DECLINED");
+  }
+  void notify.sendPushNotification(worker.id, "You've been assigned to a confirmed shift", `You've been assigned to "${job!.title}".`, { jobId }, "JOB_ASSIGNED");
+  if (job!.forParticipantUserId) {
+    void notify.sendPushNotification(job!.forParticipantUserId, "Your worker has changed", previousWorkerId ? `Your worker has changed to ${firstName}.` : `${firstName} is coming to your support.`, { jobId }, "JOB_ASSIGNED");
+  }
+  for (const coordinatorId of await authorisedCoordinatorIds(job!)) {
+    void notify.sendPushNotification(coordinatorId, "Worker assigned", previousWorkerId ? `Your worker has changed to ${firstName} for "${job!.title}".` : `${firstName} is assigned to "${job!.title}".`, { jobId }, "JOB_ASSIGNED");
+  }
 
   return updated;
 }
@@ -2604,7 +2768,7 @@ export async function assignWorker(
 // The screen shows 10 seconds; the server allows 15 so slow connections don't lose a genuine Undo.
 export const UNDO_WINDOW_MS = 15_000;
 
-export async function sendDirectOffer(jobId: string, posterId: string, activeRole: UserRole, targetUserId: string) {
+export async function sendDirectOffer(jobId: string, posterId: string, activeRole: UserRole, targetUserId: string, terms: OfferTermsInput = {}) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
   if (job!.postedByUserId !== posterId) throw new ForbiddenError("Only the poster can send an offer.");
@@ -2626,6 +2790,7 @@ export async function sendDirectOffer(jobId: string, posterId: string, activeRol
     throw new ApiError(403, "SUBSCRIPTION_LIMIT", "Direct offers need active Pro and the Growth add-on. They aren't available with free posts or a Shift Pass.");
   }
   const target = await prisma.user.findUnique({ where: { id: targetUserId }, select: { id: true, status: true, accountType: true, roles: { select: { role: true } } } });
+  if (target?.roles.some((r) => r.role === "PROVIDER")) await assertNdiaEligible(targetUserId, job!);
   if (!target || target.status !== "ACTIVE") throw new NotFoundError("That professional isn't available.");
   if (target.accountType === "MANAGED") throw new BadRequestError("Employed workers are rostered by their Provider. Send the offer to the Provider instead.");
   const role: UserRole | null = target.roles.some((r) => r.role === "PROVIDER") ? "PROVIDER" : target.roles.some((r) => r.role === "SUPPORT_WORKER") ? "SUPPORT_WORKER" : null;
@@ -2639,7 +2804,7 @@ export async function sendDirectOffer(jobId: string, posterId: string, activeRol
     : await prisma.jobApplication.create({
         data: { jobId, applicantUserId: targetUserId, applicantRole: role, status: "SHORTLISTED", applicationData: { directOffer: true, directOfferAt: new Date().toISOString() } as Prisma.InputJsonValue },
       });
-  return selectApplicant(jobId, app.id, posterId);
+  return selectApplicant(jobId, app.id, posterId, terms);
 }
 
 /** Poster undoes an offer within 10 seconds of sending it, if it hasn't been answered. */
@@ -2656,7 +2821,7 @@ export async function undoOffer(jobId: string, posterId: string, appId?: string)
     const { offerSentAt: _s, ...rest } = offerData(app);
     await prisma.jobApplication.update({ where: { id: app.id }, data: { status: "SHORTLISTED", applicationData: rest as Prisma.InputJsonValue } });
   } else {
-    if (job!.status !== "ASSIGNED" || job!.workerConfirmedAt || !job!.selectedAt) throw new BadRequestError("This offer can no longer be undone.");
+    if (job!.status !== "OFFERED" || !job!.selectedAt) throw new BadRequestError("This offer can no longer be undone.");
     if (now - job!.selectedAt.getTime() > UNDO_WINDOW_MS) throw new BadRequestError("Undo is only available for 10 seconds.");
     await prisma.$transaction([
       prisma.supportRequest.update({ where: { id: jobId }, data: { status: "OPEN", selectedApplicantUserId: null, selectedAt: null, assignedWorkerUserId: null } }),
@@ -2710,11 +2875,137 @@ export async function undoAcceptance(jobId: string, userId: string) {
   // Guard: another action (a message, change request or edit) after acceptance blocks Undo.
   if (job!.updatedAt.getTime() - confirmedAt > 2000) throw new BadRequestError("This booking changed after you accepted it, so it can't be undone.");
   await prisma.$transaction([
-    prisma.supportRequest.update({ where: { id: jobId }, data: { workerConfirmedAt: null, assignedWorkerUserId: null } }),
+    prisma.supportRequest.update({ where: { id: jobId }, data: { status: "OFFERED", workerConfirmedAt: null, assignedWorkerUserId: null } }),
     prisma.jobApplication.updateMany({ where: { jobId, status: "REQUEST_FILLED", updatedAt: { gte: new Date(confirmedAt - 2000) } }, data: { status: "INTERESTED" } }),
   ]);
   void notify.sendPushNotification(job!.postedByUserId, "Acceptance undone", `The acceptance for "${job!.title}" was undone. The offer is open again until its deadline.`, { jobId }, "JOB_ASSIGNMENT_DECLINED");
   return prisma.supportRequest.findUnique({ where: { id: jobId }, select: JOB_WRITE_SELECT });
+}
+
+/** Part D: the authorised Support Coordinator(s) for a request. The poster if a coordinator posted it; otherwise the
+ *  coordinators connected to the participant who hold replacement or booking-confirmation rights. */
+export async function authorisedCoordinatorIds(job: { postedByUserId: string; forParticipantUserId: string | null }): Promise<string[]> {
+  const poster = await prisma.user.findUnique({ where: { id: job.postedByUserId }, select: { roles: { select: { role: true } } } });
+  if (poster?.roles.some((r) => r.role === "COORDINATOR")) return [job.postedByUserId];
+  if (!job.forParticipantUserId) return [];
+  const connections = await prisma.coordinatorParticipantConnection.findMany({
+    where: {
+      participantUserId: job.forParticipantUserId,
+      status: "ACCEPTED",
+      OR: [{ canManageReplacements: true }, { canConfirmBookings: true }],
+    },
+    select: { coordinatorUserId: true },
+  });
+  return connections.map((c) => c.coordinatorUserId);
+}
+
+/** Part D: a Provider booking needs an assigned worker before it starts or attendance is recorded. */
+async function assertProviderBookingStaffed(job: { id: string; assignedWorkerUserId: string | null; selectedApplicantUserId: string | null }): Promise<void> {
+  if (job.assignedWorkerUserId || !job.selectedApplicantUserId) return;
+  const app = await prisma.jobApplication.findUnique({ where: { jobId_applicantUserId: { jobId: job.id, applicantUserId: job.selectedApplicantUserId } }, select: { applicantRole: true } });
+  if (app?.applicantRole === "PROVIDER") throw new BadRequestError("Assign a worker to this booking first.");
+}
+
+// ─── Part D: reminders while a Provider booking has no worker ─────────────────
+// Thresholds are minutes. Timing band is worked out at confirmation (time from confirmation to the shift start).
+// Provider: one-off reminders after confirmation and before the start, plus a repeat while unassigned.
+// Poster and authorised Support Coordinator: one alert before the start. No automatic cancellation.
+export const UNASSIGNED_REMINDER_PLAN = {
+  LAST_MIN:     { providerRepeatEveryMin: 15,   providerAfterConfirmMin: [0],        providerBeforeStartMin: [] as number[],          posterBeforeStartMin: 60 },
+  URGENT:       { providerRepeatEveryMin: 30,   providerAfterConfirmMin: [0],        providerBeforeStartMin: [] as number[],          posterBeforeStartMin: 120 },
+  SHORT_NOTICE: { providerRepeatEveryMin: null, providerAfterConfirmMin: [60],       providerBeforeStartMin: [720, 240],              posterBeforeStartMin: 240 },
+  ROUTINE:      { providerRepeatEveryMin: null, providerAfterConfirmMin: [1440],     providerBeforeStartMin: [2880, 1440],           posterBeforeStartMin: 1440 },
+} as const;
+
+export type ReminderBand = keyof typeof UNASSIGNED_REMINDER_PLAN;
+
+export function timingBandAtConfirmation(startAt: Date, confirmedAt: Date): ReminderBand {
+  const hours = (startAt.getTime() - confirmedAt.getTime()) / 3600000;
+  if (hours <= 2) return "LAST_MIN";
+  if (hours <= 6) return "URGENT";
+  if (hours <= 48) return "SHORT_NOTICE";
+  return "ROUTINE";
+}
+
+export async function remindUnassignedProviderBookings(now: Date = new Date()): Promise<number> {
+  const bookings = await prisma.supportRequest.findMany({
+    where: { status: "ASSIGNED", workerConfirmedAt: { not: null }, assignedWorkerUserId: null, selectedApplicantUserId: { not: null }, scheduledStartAt: { gt: now } },
+    select: { id: true, title: true, postedByUserId: true, forParticipantUserId: true, scheduledStartAt: true, workerConfirmedAt: true, selectedApplicantUserId: true },
+    take: 200,
+  });
+  let sent = 0;
+  for (const b of bookings) {
+    const providerId = b.selectedApplicantUserId!;
+    const app = await prisma.jobApplication.findUnique({
+      where: { jobId_applicantUserId: { jobId: b.id, applicantUserId: providerId } },
+      select: { id: true, applicantRole: true, applicationData: true },
+    });
+    if (!app || app.applicantRole !== "PROVIDER") continue;
+    const confirmedAt = b.workerConfirmedAt!;
+    const plan = UNASSIGNED_REMINDER_PLAN[timingBandAtConfirmation(b.scheduledStartAt, confirmedAt)];
+    const ad = (app.applicationData ?? {}) as Record<string, unknown>;
+    const state = (ad.unassignedReminders ?? { sentKeys: [], providerLastAt: null }) as { sentKeys: string[]; providerLastAt: string | null };
+    const sentKeys = new Set(state.sentKeys);
+    const minutesToStart = (b.scheduledStartAt.getTime() - now.getTime()) / 60000;
+    const minutesSinceConfirm = (now.getTime() - confirmedAt.getTime()) / 60000;
+    const lastAt = state.providerLastAt ? new Date(state.providerLastAt).getTime() : null;
+    let providerLastAt = state.providerLastAt;
+    const dueProvider: string[] = [];
+    for (const m of plan.providerAfterConfirmMin) if (minutesSinceConfirm >= m && !sentKeys.has(`p-after-${m}`)) { sentKeys.add(`p-after-${m}`); dueProvider.push(`p-after-${m}`); }
+    for (const m of plan.providerBeforeStartMin) if (minutesToStart <= m && !sentKeys.has(`p-before-${m}`)) { sentKeys.add(`p-before-${m}`); dueProvider.push(`p-before-${m}`); }
+    if (plan.providerRepeatEveryMin && lastAt !== null && (now.getTime() - lastAt) / 60000 >= plan.providerRepeatEveryMin) dueProvider.push("p-repeat");
+    if (dueProvider.length) {
+      providerLastAt = now.toISOString();
+      void notify.sendPushNotification(providerId, "Assign a worker", `Assign a worker to "${b.title}" before the shift starts.`, { jobId: b.id }, "JOB_ASSIGNED");
+      sent++;
+    }
+    if (minutesToStart <= plan.posterBeforeStartMin && !sentKeys.has(`poster-${plan.posterBeforeStartMin}`)) {
+      sentKeys.add(`poster-${plan.posterBeforeStartMin}`);
+      const recipients = [b.postedByUserId, ...(await authorisedCoordinatorIds(b))];
+      for (const userId of [...new Set(recipients)]) {
+        void notify.sendPushNotification(userId, "No worker assigned yet", `"${b.title}" has no worker assigned. Message the Provider, find a replacement or cancel.`, { jobId: b.id }, "JOB_ASSIGNED");
+      }
+      sent++;
+    }
+    if (sentKeys.size !== state.sentKeys.length || providerLastAt !== state.providerLastAt) {
+      await prisma.jobApplication.update({
+        where: { id: app.id },
+        data:  { applicationData: { ...ad, unassignedReminders: { sentKeys: [...sentKeys], providerLastAt } } as Prisma.InputJsonValue },
+      });
+    }
+  }
+  return sent;
+}
+
+// ─── Booking flow v3 Part F: raise a concern with the Provider ────────────────
+
+export async function raiseConcern(jobId: string, userId: string, input: { category: "WORKER" | "TIMING" | "SAFETY" | "OTHER"; message: string }) {
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
+  requireJob(job, jobId);
+  const providerId = job!.selectedApplicantUserId;
+  const booked = providerId
+    ? await prisma.jobApplication.findUnique({ where: { jobId_applicantUserId: { jobId, applicantUserId: providerId } }, select: { applicantRole: true } })
+    : null;
+  if (job!.status !== "ASSIGNED" || !job!.workerConfirmedAt || booked?.applicantRole !== "PROVIDER" || !providerId) {
+    throw new BadRequestError("Concerns can be raised on a confirmed Provider booking.");
+  }
+  const isParticipant = job!.forParticipantUserId === userId;
+  const isPoster = job!.postedByUserId === userId;
+  const isCoordinator = (await authorisedCoordinatorIds(job!)).includes(userId);
+  if (!isParticipant && !isPoster && !isCoordinator) throw new ForbiddenError("Only the participant or the authorised Support Coordinator can raise a concern.");
+
+  // Posted into the poster side's thread with this Provider, so other responders never see it.
+  const message = await prisma.jobMessage.create({
+    data: { jobId, senderUserId: userId, body: input.message, counterpartUserId: providerId, concernCategory: input.category },
+    include: { sender: { select: { id: true, name: true, avatarUrl: true } } },
+  });
+  const admins = await prisma.providerAdministrator.findMany({ where: { providerUserId: providerId, status: "ACTIVE" }, select: { userId: true } });
+  const label = { WORKER: "Worker", TIMING: "Timing", SAFETY: "Safety", OTHER: "Other" }[input.category];
+  for (const recipient of [...new Set([providerId, ...admins.map((a) => a.userId)])]) {
+    void notify.sendPushNotification(recipient, `Concern raised: ${label}`, `A concern was raised about "${job!.title}".`, { jobId }, "NEW_MESSAGE");
+  }
+  // SAFETY concerns also offer the existing incident flow in the UI.
+  return { message, offerIncidentReport: input.category === "SAFETY" };
 }
 
 // ─── Accept offer (worker/provider accepts = booking confirmed) ──────────────
@@ -2727,7 +3018,7 @@ export async function undoAcceptance(jobId: string, userId: string) {
 // Clashes are checked now, and an expired offer can't be accepted.
 
 export function offerRespondBy(job: { status: JobStatus; selectedAt: Date | null; scheduledStartAt: Date; workerConfirmedAt: Date | null }): Date | null {
-  if (job.status !== "ASSIGNED" || job.workerConfirmedAt || !job.selectedAt) return null;
+  if (job.status !== "OFFERED" || !job.selectedAt) return null;
   return offerDeadline(job.selectedAt, job.scheduledStartAt);
 }
 
@@ -2765,43 +3056,57 @@ export async function confirmAssignment(jobId: string, userId: string, input: { 
   if (job!.selectedApplicantUserId !== userId) {
     throw new ForbiddenError("Only the person or Provider this offer was sent to can accept it");
   }
-  if (job!.status !== "ASSIGNED") throw new BadRequestError("This offer is no longer open.");
   if (job!.workerConfirmedAt) throw new ConflictError("This booking is already confirmed.");
-  if (job!.scheduledStartAt <= new Date()) throw new BadRequestError("This shift has already started.");
-  if (job!.selectedAt && offerDeadline(job!.selectedAt, job!.scheduledStartAt) <= new Date()) {
+  if (job!.status !== "OFFERED") throw new BadRequestError("This offer is no longer open.");
+  // Part C: the accepted terms (hours, rate) are the offer's; the clash and deadline checks use them.
+  const offerApp = await prisma.jobApplication.findUnique({ where: { jobId_applicantUserId: { jobId, applicantUserId: userId } } });
+  const agreed = offerTermsOf(offerApp);
+  const offerJob = agreed ? { ...job!, scheduledStartAt: new Date(agreed.startAt), scheduledEndAt: new Date(agreed.endAt) } : job!;
+  if (offerJob.scheduledStartAt <= new Date()) throw new BadRequestError("This shift has already started.");
+  if (job!.selectedAt && offerDeadline(job!.selectedAt, offerJob.scheduledStartAt) <= new Date()) {
     await expireOffer(job!);
     throw new BadRequestError(OFFER_EXPIRED_MESSAGE);
   }
 
   const acceptor = await prisma.user.findUnique({ where: { id: userId }, select: { name: true, roles: { select: { role: true } } } });
-  const isProvider = !!acceptor?.roles.some((r) => r.role === "PROVIDER");
+  // Part C: the Provider path is chosen by the role the person applied with (falls back to their roles without a response).
+  const isProvider = offerApp ? offerApp.applicantRole === "PROVIDER" : !!acceptor?.roles.some((r) => r.role === "PROVIDER");
   let assignedWorkerUserId: string | null = job!.assignedWorkerUserId;
   let workerName: string | null = null;
 
   if (isProvider) {
-    if (!input.workerUserId) throw new BadRequestError("Choose the worker who will attend before accepting this offer.");
-    if (!input.rosterAuthorityConfirmed) throw new BadRequestError("Confirm you're authorised to roster this employee onto the shift.");
-    if (!input.handoverConfirmed) throw new BadRequestError("Confirm the agreement, safety, handover and suitability steps are complete.");
-    const worker = await prisma.user.findUnique({ where: { id: input.workerUserId }, include: { roles: true } });
-    if (!worker) throw new NotFoundError("Worker not found");
-    if (worker.parentUserId !== userId) throw new ForbiddenError("You can only assign an employee from your own team. Independent workers accept offers themselves.");
-    if (!worker.roles.some((r) => r.role === "SUPPORT_WORKER")) throw new BadRequestError("That user is not a support worker");
-    if (worker.status !== "ACTIVE") throw new BadRequestError("That worker's setup isn't finished yet — activate them from the Team page first.");
-    const missingDocs = await missingRequiredDocs(worker.id, "SUPPORT_WORKER");
-    if (missingDocs.length > 0) throw new ForbiddenError(`This worker can't be assigned until their documents are submitted: ${missingDocs.join("; ")}`);
-    await assertWorkerFreeAndEligible(worker.id, "SUPPORT_WORKER", job!, worker.name);
-    await assertEngagementReady(userId, worker.id, jobId);
-    assignedWorkerUserId = worker.id;
-    workerName = worker.name;
+    await assertNdiaEligible(userId, offerJob);
+    // Part C: the worker is optional at accept. Naming one needs the roster and handover declarations.
+    assignedWorkerUserId = null;
+    if (input.workerUserId) {
+      if (!input.rosterAuthorityConfirmed) throw new BadRequestError("Confirm you're authorised to roster this employee onto the shift.");
+      if (!input.handoverConfirmed) throw new BadRequestError("Confirm the agreement, safety, handover and suitability steps are complete.");
+      const worker = await prisma.user.findUnique({ where: { id: input.workerUserId }, include: { roles: true } });
+      if (!worker) throw new NotFoundError("Worker not found");
+      if (worker.parentUserId !== userId) throw new ForbiddenError("You can only assign an employee from your own team. Independent workers accept offers themselves.");
+      if (!worker.roles.some((r) => r.role === "SUPPORT_WORKER")) throw new BadRequestError("That user is not a support worker");
+      if (worker.status !== "ACTIVE") throw new BadRequestError("That worker's setup isn't finished yet — activate them from the Team page first.");
+      const missingDocs = await missingRequiredDocs(worker.id, "SUPPORT_WORKER");
+      if (missingDocs.length > 0) throw new ForbiddenError(`This worker can't be assigned until their documents are submitted: ${missingDocs.join("; ")}`);
+      await assertWorkerFreeAndEligible(worker.id, "SUPPORT_WORKER", offerJob, worker.name);
+      await assertEngagementReady(userId, worker.id, jobId);
+      assignedWorkerUserId = worker.id;
+      workerName = worker.name;
+    }
   } else {
-    await assertWorkerFreeAndEligible(userId, "SUPPORT_WORKER", job!, "You");
+    await assertWorkerFreeAndEligible(userId, "SUPPORT_WORKER", offerJob, "You");
     await assertWorkerChecksReady(userId, jobId);
   }
 
   const [updated] = await prisma.$transaction([
     prisma.supportRequest.update({
       where: { id: jobId },
-      data:  { workerConfirmedAt: new Date(), assignedWorkerUserId, featuredUntil: null },
+      // Part C: copy the offer's final terms onto the booking.
+      data:  {
+        status: "ASSIGNED", workerConfirmedAt: new Date(), assignedWorkerUserId, featuredUntil: null,
+        ...(agreed ? { scheduledStartAt: offerJob.scheduledStartAt, scheduledEndAt: offerJob.scheduledEndAt, totalHours: agreed.hours } : {}),
+        ...(agreed && agreed.rate != null ? { budgetPerHour: agreed.rate } : {}),
+      },
       select: JOB_WRITE_SELECT,
     }),
     // SW doc Window 27 "Request filled" — the other applicants weren't personally rejected; the request was filled.
@@ -2846,7 +3151,7 @@ export async function listMyOffers(userId: string) {
   const card = { id: true, title: true, category: true, suburb: true, state: true, urgency: true, scheduledStartAt: true, scheduledEndAt: true, totalHours: true, budgetPerHour: true, selectedTasks: true, postedBy: { select: { name: true } } } as const;
   const [single, staffing] = await Promise.all([
     prisma.supportRequest.findMany({
-      where: { selectedApplicantUserId: userId, status: "ASSIGNED", workerConfirmedAt: null, scheduledStartAt: { gt: now } },
+      where: { selectedApplicantUserId: userId, status: "OFFERED", scheduledStartAt: { gt: now } },
       select: { ...card, selectedAt: true },
       orderBy: { scheduledStartAt: "asc" },
       take: 20,
@@ -2887,7 +3192,7 @@ export async function declineOffer(jobId: string, userId: string) {
 async function expireOffer(job: { id: string; title: string; postedByUserId: string; selectedApplicantUserId: string | null }) {
   await prisma.$transaction([
     prisma.supportRequest.updateMany({
-      where: { id: job.id, status: "ASSIGNED", workerConfirmedAt: null },
+      where: { id: job.id, status: "OFFERED" },
       data:  { status: "OPEN", selectedApplicantUserId: null, selectedAt: null, assignedWorkerUserId: null },
     }),
     ...(job.selectedApplicantUserId ? [prisma.jobApplication.updateMany({
@@ -2902,7 +3207,7 @@ async function expireOffer(job: { id: string; title: string; postedByUserId: str
 export async function expireStaleOffers(now: Date = new Date()) {
   let expired = 0;
   const waiting = await prisma.supportRequest.findMany({
-    where: { status: "ASSIGNED", workerConfirmedAt: null, selectedAt: { not: null } },
+    where: { status: "OFFERED", selectedAt: { not: null } },
     select: { id: true, title: true, postedByUserId: true, selectedApplicantUserId: true, selectedAt: true, scheduledStartAt: true },
     take: 500,
   });
@@ -2939,6 +3244,7 @@ export async function startJob(jobId: string, userId: string) {
   if (!job!.workerConfirmedAt) {
     throw new BadRequestError("Confirm the assignment before starting this job.");
   }
+  await assertProviderBookingStaffed(job!);
   const updated = await prisma.supportRequest.update({
     where: { id: jobId },
     data:  { status: "IN_PROGRESS", startedAt: new Date() },
@@ -2962,6 +3268,7 @@ export async function confirmAttendance(jobId: string, userId: string) {
   if (job!.status !== "ASSIGNED" || !job!.workerConfirmedAt) {
     throw new BadRequestError("Attendance can be confirmed once the booking is accepted and before check-in.");
   }
+  await assertProviderBookingStaffed(job!);
   const rec = (job!.completionRecord ?? {}) as Record<string, unknown>;
   const updated = await prisma.supportRequest.update({
     where: { id: jobId },
