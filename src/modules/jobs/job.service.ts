@@ -1279,6 +1279,24 @@ async function resolveCoordinatorViewerPermissions(
   };
 }
 
+/**
+ * Name of the worker on a confirmed booking. A Provider's booking shows its assigned worker (null until one is set).
+ * A Support Worker's own booking has no assignedWorker: the worker who accepted is the booking's worker.
+ */
+async function bookedWorkerNameOf(
+  job: { id: string; status: JobStatus; assignedWorkerUserId: string | null; selectedApplicantUserId: string | null },
+  detail: { assignedWorker?: { name: string } | null; selectedApplicant?: { name: string } | null },
+): Promise<string | null> {
+  if (job.status !== "ASSIGNED") return null;
+  if (job.assignedWorkerUserId) return detail.assignedWorker?.name ?? null;
+  if (!job.selectedApplicantUserId) return null;
+  const booked = await prisma.jobApplication.findUnique({
+    where: { jobId_applicantUserId: { jobId: job.id, applicantUserId: job.selectedApplicantUserId } },
+    select: { applicantRole: true },
+  });
+  return booked?.applicantRole === "SUPPORT_WORKER" ? detail.selectedApplicant?.name ?? null : null;
+}
+
 export async function getJob(jobId: string, userId: string, activeRole: UserRole) {
   const job = await prisma.supportRequest.findUnique({
     where:   { id: jobId },
@@ -1372,6 +1390,8 @@ export async function getJob(jobId: string, userId: string, activeRole: UserRole
     staffing,
     ndiaEligible,
     myOfferTerms,
+    // Who is coming on a confirmed booking (label "Confirmed · [name] is coming").
+    bookedWorkerName: await bookedWorkerNameOf(job!, detail),
     // Worker side of the Provider offer flow: PENDING (accept now) or CONFIRMED. ACCEPTED only exists on legacy offers.
     myOfferStage: ownOffer && isProviderStaffing(job!) ? (job!.status === "OPEN" ? offerStage(ownOffer) : offerStage(ownOffer) === "CONFIRMED" ? "CONFIRMED" : null) : null,
     // Offer response deadline (timing-band window, capped at the shift start) while an offer is waiting.
@@ -1381,7 +1401,7 @@ export async function getJob(jobId: string, userId: string, activeRole: UserRole
         return job!.status === "OPEN" && offerStage(ownOffer) === "PENDING" && typeof sent === "string"
           ? offerDeadline(new Date(sent), job!.scheduledStartAt).toISOString() : null;
       }
-      const d = offerRespondBy(job!);
+      const d = offerRespondBy(job!, offerStartOf(myOffer));
       return d ? d.toISOString() : null;
     })(),
     matchSummary: workerSelf ? computeMatchSummary(job!, workerSelf) : undefined,
@@ -3017,9 +3037,15 @@ export async function raiseConcern(jobId: string, userId: string, input: { categ
 //   employee is notified of the confirmed assignment and does not accept separately.
 // Clashes are checked now, and an expired offer can't be accepted.
 
-export function offerRespondBy(job: { status: JobStatus; selectedAt: Date | null; scheduledStartAt: Date; workerConfirmedAt: Date | null }): Date | null {
+/** Start of the agreed offer (Part C). Null when the response carries no offer terms, so the posted start applies. */
+export function offerStartOf(app: { applicationData: unknown } | null | undefined): Date | null {
+  const t = offerTermsOf(app);
+  return t ? new Date(t.startAt) : null;
+}
+
+export function offerRespondBy(job: { status: JobStatus; selectedAt: Date | null; scheduledStartAt: Date; workerConfirmedAt: Date | null }, offerStart?: Date | null): Date | null {
   if (job.status !== "OFFERED" || !job.selectedAt) return null;
-  return offerDeadline(job.selectedAt, job.scheduledStartAt);
+  return offerDeadline(job.selectedAt, offerStart ?? job.scheduledStartAt);
 }
 
 /** Employees a Provider can roster onto this request, best match first. */
@@ -3152,7 +3178,7 @@ export async function listMyOffers(userId: string) {
   const [single, staffing] = await Promise.all([
     prisma.supportRequest.findMany({
       where: { selectedApplicantUserId: userId, status: "OFFERED", scheduledStartAt: { gt: now } },
-      select: { ...card, selectedAt: true },
+      select: { ...card, selectedAt: true, applications: { where: { status: "SELECTED" }, select: { applicationData: true }, take: 1 } },
       orderBy: { scheduledStartAt: "asc" },
       take: 20,
     }),
@@ -3163,7 +3189,7 @@ export async function listMyOffers(userId: string) {
     }),
   ]);
   const out = [
-    ...single.map((j) => ({ ...j, from: j.postedBy.name, respondBy: j.selectedAt ? offerDeadline(j.selectedAt, j.scheduledStartAt) : null })),
+    ...single.map(({ applications, ...j }) => ({ ...j, from: j.postedBy.name, respondBy: j.selectedAt ? offerDeadline(j.selectedAt, offerStartOf(applications[0]) ?? j.scheduledStartAt) : null })),
     ...staffing.filter((a) => offerStage(a) === "PENDING").map((a) => {
       const sent = offerData(a).offerSentAt;
       return { ...a.job, from: a.job.postedBy.name, respondBy: typeof sent === "string" ? offerDeadline(new Date(sent), a.job.scheduledStartAt) : null };
@@ -3208,11 +3234,11 @@ export async function expireStaleOffers(now: Date = new Date()) {
   let expired = 0;
   const waiting = await prisma.supportRequest.findMany({
     where: { status: "OFFERED", selectedAt: { not: null } },
-    select: { id: true, title: true, postedByUserId: true, selectedApplicantUserId: true, selectedAt: true, scheduledStartAt: true },
+    select: { id: true, title: true, postedByUserId: true, selectedApplicantUserId: true, selectedAt: true, scheduledStartAt: true, applications: { where: { status: "SELECTED" }, select: { applicationData: true }, take: 1 } },
     take: 500,
   });
   for (const j of waiting) {
-    if (offerDeadline(j.selectedAt!, j.scheduledStartAt) <= now) { await expireOffer(j); expired++; }
+    if (offerDeadline(j.selectedAt!, offerStartOf(j.applications[0]) ?? j.scheduledStartAt) <= now) { await expireOffer(j); expired++; }
   }
   const staffing = await prisma.jobApplication.findMany({
     where: { status: "SELECTED", job: { status: "OPEN" } },

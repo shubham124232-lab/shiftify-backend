@@ -21,7 +21,7 @@ const providerProfileBaseSchema = z.object({
   ndisAuditStatus:                   z.string().max(60).optional(),
   // Part B: self-declared registration. Supports are JobCategory values; saving them needs the declaration tick.
   registeredSupports:                z.array(z.string().max(60)).max(20).optional(),
-  registrationExpiryDate:            z.string().datetime({ offset: true }).nullable().optional(),
+  registrationExpiryDate:            z.union([z.string().datetime({ offset: true }), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)]).nullable().optional(),
   registrationDeclaration:           z.boolean().optional(),
   gstRegistered:                     z.boolean().optional(),
   yearsInOperation:                  z.string().max(20).optional(),

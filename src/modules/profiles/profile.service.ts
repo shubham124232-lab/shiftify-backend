@@ -212,7 +212,9 @@ export async function upsertProviderProfile(userId: string, data: ProviderProfil
   ]);
   // Part B: registration supports / expiry are self-declared. Saving them needs the tick; the time is recorded.
   if (data.registeredSupports !== undefined || data.registrationExpiryDate !== undefined) {
-    if (registrationDeclaration !== true) {
+    // Only a real registration claim needs the tick; an empty support list from a non-registered Provider saves as-is.
+    const claimsRegistration = (data.registeredSupports?.length ?? 0) > 0 || !!data.registrationExpiryDate;
+    if (claimsRegistration && registrationDeclaration !== true) {
       throw new BadRequestError("Tick the declaration to confirm this registration information is accurate and current.");
     }
     (fields as Record<string, unknown>).registeredSupports = (data.registeredSupports ?? []).filter(isJobCategory);
