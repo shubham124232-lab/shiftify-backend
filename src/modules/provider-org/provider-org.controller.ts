@@ -4,6 +4,7 @@ import { success } from "../../utils/response";
 import { parse } from "../../utils/validate";
 import { prisma } from "../../lib/prisma";
 import * as svc from "./provider-org.service";
+import { providerActor, sessionCapabilities } from "../jobs/provider-permissions";
 import {
   createBranchSchema,
   updateBranchSchema,
@@ -144,7 +145,13 @@ export async function getInbox(req: Request, res: Response): Promise<void> {
 export async function getIdentity(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   const org = await prisma.providerProfile.findUnique({ where: { userId: req.user.id }, select: { businessName: true } });
-  success(res, { organisation: org?.businessName ?? null, capacity: req.providerAdmin ? "ADMINISTRATOR" : "OWNER", rolePreset: req.providerAdmin?.rolePreset ?? null });
+  success(res, {
+    organisation: org?.businessName ?? null, capacity: req.providerAdmin ? "ADMINISTRATOR" : "OWNER", rolePreset: req.providerAdmin?.rolePreset ?? null,
+    // The account this session acts as: the organisation for an Administrator, the person otherwise.
+    organisationUserId: req.user.id,
+    // Additive: the session's capability codes (Owner holds all), so the Web can hide pages the preset cannot use.
+    capabilities: (() => { const a = providerActor(req); return a ? sessionCapabilities(a) : []; })(),
+  });
 }
 
 // ─── Administrator invitations (Provider doc P16) ────────────────────────────

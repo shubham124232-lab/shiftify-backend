@@ -3,6 +3,7 @@ import { asyncHandler } from "../../utils/async-handler";
 import { requireAuth } from "../../middleware/auth.middleware";
 import { requireRole } from "../../middleware/role.middleware";
 import * as ctrl from "./provider-org.controller";
+import * as linkCtrl from "./worker-link.controller";
 
 const router = Router();
 
@@ -25,6 +26,11 @@ router.delete("/branches/:id", asyncHandler(ctrl.deleteBranch));
 
 router.get("/service-lines", asyncHandler(ctrl.listServiceLines));
 router.put("/service-lines/:category", asyncHandler(ctrl.saveServiceLine));
+
+// M2: managed worker ↔ branch links (owner or ADMINISTRATOR create and remove; any Provider actor may read).
+router.get("/worker-links", asyncHandler(linkCtrl.listWorkerLinks));
+router.post("/worker-links", asyncHandler(linkCtrl.createWorkerLink));
+router.delete("/worker-links/:id", asyncHandler(linkCtrl.removeWorkerLink));
 
 router.post("/administrators", asyncHandler(ctrl.createAdministrator));
 router.get("/administrators", asyncHandler(ctrl.listAdministrators));

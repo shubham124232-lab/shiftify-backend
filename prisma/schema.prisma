@@ -343,6 +343,7 @@ model User {
   jobsSelected           SupportRequest[]        @relation("SelectedApplicant")
   jobsAssigned           SupportRequest[]        @relation("AssignedWorker")
   jobsCancelled          SupportRequest[]        @relation("CancelledBy")
+  jobsCreatedByActor     SupportRequest[]        @relation("CreatedByActor")
   jobApplications        JobApplication[]
   jobAssignments         JobAssignment[]         @relation("JobAssignmentWorker")
   reviewsGiven           Review[]                @relation("ReviewsGiven")
@@ -400,6 +401,10 @@ model User {
   administratorRoles        ProviderAdministrator[] @relation("ProviderAdminPerson")
   providerTeamMembers       ProviderTeamMember[]    @relation("ProviderTeamMembers")
   claimedTeamMemberships    ProviderTeamMember[]    @relation("ProviderTeamMemberClaimedBy")
+  // M2 (approved 2026-12-08): managed worker ↔ branch links (see ProviderWorkerLink).
+  workerLinksAsOrg          ProviderWorkerLink[]    @relation("ProviderWorkerLinkOrg")
+  workerLinksAsWorker       ProviderWorkerLink[]    @relation("ProviderWorkerLinkWorker")
+  workerLinksCreated        ProviderWorkerLink[]    @relation("ProviderWorkerLinkCreatedBy")
 
   featuredShiftPurchases FeaturedShiftPurchase[]
   platinumTileCampaigns  PlatinumTileCampaign[]
@@ -1350,6 +1355,9 @@ model SupportRequest {
   providerCaseId         String? // Provider Participants demo: the private case this request was posted from
   requestType            String?
   responsibleAdminUserId String?
+  // M1 (approved 2026-12-08): the human who actually created the request (the acting person, not the organisation).
+  // NULL for historical rows whose creator cannot be verified. Never used to grant access on its own.
+  createdByActorUserId   String?
   workersRequired        Int     @default(1)
   distribution           Json?
   internalOffers    InternalShiftOffer[]
@@ -1482,6 +1490,7 @@ model SupportRequest {
   meetAndGreets          MeetAndGreet[]
   changeRequests         JobChangeRequest[]
   bookmarks              JobBookmark[]
+  createdByActor         User?    @relation("CreatedByActor", fields: [createdByActorUserId], references: [id], onDelete: SetNull)
 
   @@index([providerCaseId])
   @@index([status])
@@ -1491,6 +1500,7 @@ model SupportRequest {
   @@index([postedByUserId])
   @@index([forParticipantUserId])
   @@index([selectedApplicantUserId])
+  @@index([createdByActorUserId])
   @@index([assignedWorkerUserId])
   @@index([shiftType])
   @@index([fundingType])
@@ -2302,6 +2312,7 @@ model ProviderBranch {
 
   administrators ProviderAdministrator[]
   teamMembers    ProviderTeamMember[]
+  workerLinks    ProviderWorkerLink[]
 
   @@index([providerUserId])
 }
@@ -2349,13 +2360,13 @@ model ProviderAdministrator {
   user           User             @relation("ProviderAdminPerson", fields: [userId], references: [id], onDelete: Cascade)
   branches       ProviderBranch[]
   createdAt      DateTime         @default(now())
-  // Labels only for now — presets are shown and stored but not yet enforced.
+  // Enforced: each preset maps to capability codes in src/modules/jobs/provider-permissions.ts.
   rolePreset     String           @default("ADMINISTRATOR") // ADMINISTRATOR | BRANCH_MANAGER | INTAKE | WORKFORCE | READ_ONLY
   // Provider doc P16: invitation lifecycle. PENDING -> ACTIVE (accepted) | EXPIRED | REVOKED. Existing rows stay ACTIVE.
   status         String           @default("ACTIVE") // PENDING | ACTIVE | INACTIVE | EXPIRED | REVOKED
   inviteExpiresAt DateTime?
   acceptedAt      DateTime?
-  // Provider demo "Billing access" (label only for now, like the role presets).
+  // Provider demo "Billing access": enforced as the BIL capability (billing changes need it; the Owner always has it).
   billingAccess  Boolean          @default(false)
   // Approved demo invite form (additive): optional code typed by the inviter. Stored only; no referral programme validates it yet.
   referralCode   String?
@@ -2407,6 +2418,8 @@ model ProviderTeamMember {
   claimedByUser             User?          @relation("ProviderTeamMemberClaimedBy", fields: [claimedByUserId], references: [id], onDelete: SetNull)
   createdAt                 DateTime       @default(now())
 
+  workerLinks               ProviderWorkerLink[]
+
   @@unique([providerUserId, mobile])
   @@index([providerUserId])
   @@index([branchId])
@@ -2417,6 +2430,31 @@ model ProviderTeamMember {
 // and tier-duration-capped. Never changes genuine urgency ordering — a paid
 // Routine post must not outrank a free Rapid post.
 // ───────────────────────────────────────────────────────────────────────────
+
+// M2 (approved 2026-12-08): link between a managed Worker account and a branch of its Provider organisation.
+// One row per worker-branch pair, so one worker can serve several branches. ProviderTeamMember stays the roster
+// record (one branch per row, unique on providerUserId+mobile) and is untouched except for this optional back-link.
+// claimedByUserId (independent claim) is NOT used here. Never backfilled: existing workers stay unlinked until an
+// owner or administrator links them on the Team screen. removedAt soft-removes a link.
+model ProviderWorkerLink {
+  id              String              @id @default(uuid())
+  providerUserId  String
+  provider        User                @relation("ProviderWorkerLinkOrg", fields: [providerUserId], references: [id], onDelete: Cascade)
+  workerUserId    String
+  worker          User                @relation("ProviderWorkerLinkWorker", fields: [workerUserId], references: [id], onDelete: Cascade)
+  branchId        String
+  branch          ProviderBranch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  teamMemberId    String?
+  teamMember      ProviderTeamMember? @relation(fields: [teamMemberId], references: [id], onDelete: SetNull)
+  createdByUserId String?
+  createdBy       User?               @relation("ProviderWorkerLinkCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  createdAt       DateTime            @default(now())
+  removedAt       DateTime?
+
+  @@unique([providerUserId, workerUserId, branchId])
+  @@index([workerUserId])
+  @@index([branchId])
+}
 
 model FeaturedShiftPurchase {
   id                String         @id @default(uuid())

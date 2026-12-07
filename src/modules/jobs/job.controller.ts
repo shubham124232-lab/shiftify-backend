@@ -1,9 +1,22 @@
 import type { Request, Response } from "express";
-import { UnauthorizedError, BadRequestError } from "../../lib/errors";
+import { UnauthorizedError, BadRequestError, ForbiddenError, NotFoundError } from "../../lib/errors";
 import { success } from "../../utils/response";
 import { parse } from "../../utils/validate";
 import * as svc from "./job.service";
 import * as applicantDocs from "./applicant-documents.service";
+import { assignScopeOf, providerActor, hasCap, canSeeBranch, viewerCapabilitiesFor, type ProviderActor } from "./provider-permissions";
+import { prisma } from "../../lib/prisma";
+
+// Adds viewerCapabilities (display hint for Web) to each request row a Provider can see.
+async function withCapabilities<T extends { id: string }>(actor: ProviderActor, rows: T[]): Promise<(T & { viewerCapabilities: string[] })[]> {
+  if (rows.length === 0) return [];
+  const meta = await prisma.supportRequest.findMany({
+    where:  { id: { in: rows.map((r) => r.id) } },
+    select: { id: true, postedByUserId: true, branchId: true, createdByActorUserId: true },
+  });
+  const caps = await viewerCapabilitiesFor(actor, meta);
+  return rows.map((r) => ({ ...r, viewerCapabilities: caps[r.id] ?? [] }));
+}
 import {
   createJobSchema,
   publishJobSchema,
@@ -44,7 +57,7 @@ function role(req: Request): UserRole {
 export async function createJob(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   const data = parse(createJobSchema, req.body);
-  const job  = await svc.createJob(req.user.id, role(req), data);
+  const job  = await svc.createJob(req.user.id, role(req), data, req.actorUserId ?? req.user.id);
   success(res, { job }, 201);
 }
 
@@ -73,6 +86,17 @@ export async function listMyJobs(req: Request, res: Response): Promise<void> {
     ? { limit: Math.min(limitN, 100), offset: Math.max(0, Number.parseInt(String(req.query.offset ?? "0"), 10) || 0) }
     : undefined;
   const result = await svc.listMyJobs(req.user.id, role(req), status, page);
+  const actor = providerActor(req);
+  if (actor) {
+    // Branch isolation: drop organisation requests outside this administrator's branches (detail route returns 404 for them).
+    const meta = await prisma.supportRequest.findMany({
+      where:  { id: { in: result.jobs.map((j) => j.id) } },
+      select: { id: true, postedByUserId: true, branchId: true },
+    });
+    const hidden = new Set(meta.filter((m) => m.postedByUserId === actor.orgId && !canSeeBranch(actor, m.branchId)).map((m) => m.id));
+    result.jobs = result.jobs.filter((j) => !hidden.has(j.id));
+    result.jobs = await withCapabilities(actor, result.jobs);
+  }
   success(res, result);
 }
 
@@ -80,6 +104,21 @@ export async function listMyJobs(req: Request, res: Response): Promise<void> {
 export async function getJob(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   const job = await svc.getJob(req.params.id, req.user.id, role(req));
+  const actor = providerActor(req);
+  if (actor && job) {
+    // Branch isolation: an organisation request outside this administrator's branches is not shown (same 404 as the action routes).
+    const meta = await prisma.supportRequest.findUnique({ where: { id: req.params.id }, select: { postedByUserId: true, branchId: true } });
+    if (meta && meta.postedByUserId === actor.orgId && !canSeeBranch(actor, meta.branchId)) throw new NotFoundError("Request not found");
+    // Embedded applicants follow the same rules as GET /:id/applications: none without applicants.list, summary only without applicants.profile.
+    const j = job as unknown as Record<string, unknown>;
+    if (meta?.postedByUserId === actor.orgId && Array.isArray(j.applications)) {
+      if (!hasCap(actor, "AR")) j.applications = [];
+      else if (!hasCap(actor, "AP")) j.applications = (j.applications as Record<string, unknown>[]).map(applicantSummary);
+    }
+    const [withCaps] = await withCapabilities(actor, [job as unknown as { id: string }]);
+    success(res, { job: withCaps });
+    return;
+  }
   success(res, { job });
 }
 
@@ -95,14 +134,14 @@ export async function cancelJob(req: Request, res: Response): Promise<void> {
 export async function createReplacementRequest(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   const data = parse(createReplacementSchema, req.body);
-  const job  = await svc.createReplacementRequest(req.params.id, req.user.id, role(req), data);
+  const job  = await svc.createReplacementRequest(req.params.id, req.user.id, role(req), data, req.actorUserId ?? req.user.id);
   success(res, { job }, 201);
 }
 
 // POST /jobs/:id/duplicate — participant portfolio "Repeat previous request"
 export async function duplicateJob(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  const job = await svc.duplicateJob(req.params.id, req.user.id);
+  const job = await svc.duplicateJob(req.params.id, req.user.id, req.actorUserId ?? req.user.id);
   success(res, { job }, 201);
 }
 
@@ -145,7 +184,7 @@ export async function publishJob(req: Request, res: Response): Promise<void> {
 export async function assignWorker(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   const data = parse(assignWorkerSchema, req.body);
-  const job  = await svc.assignWorker(req.params.id, req.user.id, data);
+  const job  = await svc.assignWorker(req.params.id, req.user.id, data, assignScopeOf(req));
   success(res, { job });
 }
 
@@ -153,11 +192,16 @@ export async function assignWorker(req: Request, res: Response): Promise<void> {
 export async function confirmAssignment(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   const body = (req.body ?? {}) as { workerUserId?: unknown; rosterAuthorityConfirmed?: unknown; handoverConfirmed?: unknown };
+  const namedWorker = typeof body.workerUserId === "string" && body.workerUserId ? body.workerUserId : undefined;
+  // Naming a worker at acceptance is a worker-assignment act: the organisation needs worker.assign (WA).
+  const scope = assignScopeOf(req);
+  const actor = providerActor(req);
+  if (namedWorker && actor && !hasCap(actor, "WA")) throw new ForbiddenError("Your role cannot assign workers.");
   const job = await svc.confirmAssignment(req.params.id, req.user.id, {
-    workerUserId: typeof body.workerUserId === "string" && body.workerUserId ? body.workerUserId : undefined,
+    workerUserId: namedWorker,
     rosterAuthorityConfirmed: body.rosterAuthorityConfirmed === true,
     handoverConfirmed: body.handoverConfirmed === true,
-  });
+  }, scope);
   success(res, { job });
 }
 
@@ -211,6 +255,16 @@ export async function applyToJob(req: Request, res: Response): Promise<void> {
   success(res, { application: app }, 201);
 }
 
+// Summary fields an INTAKE actor may see for each applicant (approved: "authorised applicant summaries").
+const SUMMARY_KEYS = ["id", "status", "applicantRole", "applicantUserId", "createdAt", "rating", "rate", "responseType", "availability", "proposedStartAt", "proposedEndAt", "ndiaEligible", "bestScore", "bestMatch"];
+function applicantSummary(row: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of SUMMARY_KEYS) if (k in row) out[k] = row[k];
+  const app = (row.applicant ?? {}) as Record<string, unknown>;
+  out.applicant = { id: app.id, name: app.name, avatarUrl: app.avatarUrl, providerSummary: app.providerSummary ?? null };
+  return out;
+}
+
 // GET /jobs/:id/applications
 export async function listApplications(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
@@ -220,6 +274,13 @@ export async function listApplications(req: Request, res: Response): Promise<voi
   const availability = q.availability === "FULL" || q.availability === "PARTIAL" ? q.availability : undefined;
   const sort = (["best", "rating", "rate", "newest"] as const).find((x) => x === q.sort);
   const result = await svc.listApplications(req.params.id, req.user.id, { page: num(q.page), pageSize: num(q.pageSize), role, availability, sort });
+  // INTAKE (no applicants.profile): summary only. Notes, offer data, documents and contact details are removed.
+  const actor = providerActor(req);
+  if (actor && !hasCap(actor, "AP")) {
+    const r = result as unknown as Record<string, unknown>;
+    const key = Array.isArray(r.items) ? "items" : Array.isArray(r.applications) ? "applications" : null;
+    if (key) r[key] = (r[key] as Record<string, unknown>[]).map(applicantSummary);
+  }
   success(res, result);
 }
 
@@ -382,7 +443,7 @@ export async function sendMessage(req: Request, res: Response): Promise<void> {
 export async function getMessages(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   const withUser = typeof req.query.with === "string" && req.query.with ? req.query.with : undefined;
-  const msgs = await svc.getMessages(req.params.id, req.user.id, withUser);
+  const msgs = await svc.getMessages(req.params.id, req.user.id, withUser, role(req));
   success(res, { messages: msgs });
 }
 
@@ -479,7 +540,7 @@ export async function rebroadcastJob(req: Request, res: Response): Promise<void>
 // GET /jobs/:id/rosterable-workers — Provider's eligible employees for an offer it received (best match first).
 export async function listRosterableWorkers(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  success(res, await svc.listRosterableWorkers(req.params.id, req.user.id));
+  success(res, await svc.listRosterableWorkers(req.params.id, req.user.id, assignScopeOf(req)));
 }
 
 // POST /jobs/:id/direct-offer — offer to a suitable professional who hasn't applied.

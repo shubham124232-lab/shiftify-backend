@@ -450,9 +450,30 @@ const sections: Record<string, () => Promise<void>> = {
       "unsubscribed worker blocked (SUBSCRIPTION_REQUIRED)", `status=${rr.status} code=${errCode(rr)}`);
   },
 
+  // Booking flow v3 case 12: the RESPONSES_USE_FREE_ACTIONS switch. Run once against a normal server (switch on)
+  // and once against a server started with RESPONSES_USE_FREE_ACTIONS=false, passing SMOKE_FREE_ACTIONS_OFF=1.
+  async freeactions() {
+    const off = process.env.SMOKE_FREE_ACTIONS_OFF === "1";
+    const p = await ensureParticipant();
+    const prov = await makeProvider("free", ["PERSONAL_CARE"]);
+    if (!prov.id) return;
+    // Test setup: use up the 10 introductory actions directly.
+    await prisma.providerProfile.update({ where: { userId: prov.id }, data: { introductoryActionsUsed: 10 } });
+    const jr = await req("POST", "/jobs", jobBody("Free actions switch"), p.token);
+    const jid = (data(jr).job ?? data(jr)).id as string;
+    const ar = await req("POST", `/jobs/${jid}/apply`, {}, prov.token);
+    const used = (await prisma.providerProfile.findUnique({ where: { userId: prov.id }, select: { introductoryActionsUsed: true } }))?.introductoryActionsUsed;
+    if (off) {
+      report(ar.status === 201, "case 12 switch off: free-tier Provider past the limit can respond", `status=${ar.status} ${JSON.stringify(ar.body).slice(0, 140)}`);
+      report(used === 10, "case 12 switch off: no introductory action deducted", `used=${used}`);
+    } else {
+      report(ar.status === 403 && errCode(ar) === "SUBSCRIPTION_LIMIT", "case 12 switch on: free-tier Provider past the limit is blocked", `status=${ar.status} code=${errCode(ar)}`);
+    }
+  },
+
   // Booking flow v3 cases reachable without a Provider account. Not covered here (need a Provider profile,
   // a timed job or the cron): NDIA rule (3), Provider accept with no worker (6), assign and swap (7),
-  // reminder cron (8), concern (10), the RESPONSES_USE_FREE_ACTIONS flag (12), dual-role path (13).
+  // reminder cron (8), concern (10), dual-role path (13). Case 12 is the freeactions section.
   async booking() {
     const p = await ensureParticipant();
     const w = await ensureWorker();

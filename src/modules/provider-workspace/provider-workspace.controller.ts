@@ -4,15 +4,23 @@ import { UnauthorizedError } from "../../lib/errors";
 import { success } from "../../utils/response";
 import { parse } from "../../utils/validate";
 import * as svc from "./provider-workspace.service";
+import { providerActor, hasCap } from "../jobs/provider-permissions";
+
+// Display hint for Web: whether the acting Provider may respond to these requests (BR). The apply route re-checks.
+function withRespondCapability(req: Request, body: { requests?: Record<string, unknown>[] }) {
+  const actor = providerActor(req);
+  const canRespond = !!actor && hasCap(actor, "BR");
+  return { ...body, requests: body.requests?.map((r) => ({ ...r, viewerCapabilities: canRespond ? ["BR"] : [] })) };
+}
 
 const uid = (req: Request): string => {
   if (!req.user) throw new UnauthorizedError();
   return req.user.id;
 };
 
-export async function getMatched(req: Request, res: Response): Promise<void> { success(res, await svc.matchedRequests(uid(req))); }
-export async function getBrowse(req: Request, res: Response): Promise<void> { success(res, await svc.browseRequests(uid(req))); }
-export async function getSaved(req: Request, res: Response): Promise<void> { success(res, await svc.savedRequests(uid(req))); }
+export async function getMatched(req: Request, res: Response): Promise<void> { success(res, withRespondCapability(req, await svc.matchedRequests(uid(req)))); }
+export async function getBrowse(req: Request, res: Response): Promise<void> { success(res, withRespondCapability(req, await svc.browseRequests(uid(req)))); }
+export async function getSaved(req: Request, res: Response): Promise<void> { success(res, withRespondCapability(req, await svc.savedRequests(uid(req)))); }
 export async function getConfirmedStarts(req: Request, res: Response): Promise<void> { success(res, await svc.confirmedStarts(uid(req))); }
 export async function getOffersAndAssignments(req: Request, res: Response): Promise<void> { success(res, await svc.offersAndAssignments(uid(req))); }
 export async function getPromotions(req: Request, res: Response): Promise<void> { success(res, await svc.promotions(uid(req))); }
