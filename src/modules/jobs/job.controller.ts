@@ -496,6 +496,12 @@ export async function undoOffer(req: Request, res: Response): Promise<void> {
   success(res, { job: await svc.undoOffer(req.params.id, req.user.id, typeof req.body?.appId === "string" ? req.body.appId : undefined) });
 }
 
+// PATCH /jobs/:id/withdraw-offer — poster withdraws an offer the worker has not accepted yet.
+export async function withdrawOffer(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, { job: await svc.withdrawOffer(req.params.id, req.user.id) });
+}
+
 // PATCH /jobs/:id/undo-accept — 10-second guarded Undo for the person who accepted.
 export async function undoAcceptance(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();

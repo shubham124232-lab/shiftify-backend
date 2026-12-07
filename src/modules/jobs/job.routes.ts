@@ -38,6 +38,7 @@ router.patch ("/:id/assign-worker",                   asyncHandler(ctrl.assignWo
 router.post  ("/:id/direct-offer",                     asyncHandler(ctrl.sendDirectOffer));
 router.patch ("/:id/decline-offer",                    blockManagedSelfService, asyncHandler(ctrl.declineOffer));
 router.patch ("/:id/undo-offer",                       asyncHandler(ctrl.undoOffer));
+router.patch ("/:id/withdraw-offer",                   asyncHandler(ctrl.withdrawOffer));
 router.patch ("/:id/undo-accept",                      blockManagedSelfService, asyncHandler(ctrl.undoAcceptance));
 router.get   ("/:id/rosterable-workers",              asyncHandler(ctrl.listRosterableWorkers));
 router.patch ("/:id/confirm-assignment",              blockManagedSelfService, asyncHandler(ctrl.confirmAssignment));

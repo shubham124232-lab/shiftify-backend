@@ -2852,6 +2852,22 @@ export async function undoOffer(jobId: string, posterId: string, appId?: string)
   return prisma.supportRequest.findUnique({ where: { id: jobId }, select: JOB_WRITE_SELECT });
 }
 
+/** Poster withdraws an offer the worker has not accepted yet. No time limit; the job goes back to OPEN. */
+export async function withdrawOffer(jobId: string, posterId: string) {
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
+  requireJob(job, jobId);
+  if (job!.postedByUserId !== posterId) throw new ForbiddenError("Only the poster can withdraw this offer.");
+  if (isProviderStaffing(job!)) throw new BadRequestError("Provider staffing offers are declined by the provider, not withdrawn here.");
+  if (job!.status !== "OFFERED" || !job!.selectedAt || job!.workerConfirmedAt) throw new BadRequestError("This offer can no longer be withdrawn.");
+  const offeredTo = job!.selectedApplicantUserId;
+  await prisma.$transaction([
+    prisma.supportRequest.update({ where: { id: jobId }, data: { status: "OPEN", selectedApplicantUserId: null, selectedAt: null, assignedWorkerUserId: null } }),
+    prisma.jobApplication.updateMany({ where: { jobId, applicantUserId: offeredTo ?? "", status: "SELECTED" }, data: { status: "SHORTLISTED" } }),
+  ]);
+  if (offeredTo) void notify.sendPushNotification(offeredTo, "Offer withdrawn", `The offer for "${job!.title}" was withdrawn by the sender.`, { jobId }, "JOB_ASSIGNMENT_DECLINED");
+  return prisma.supportRequest.findUnique({ where: { id: jobId }, select: JOB_WRITE_SELECT });
+}
+
 type UndoRecord = { completed: boolean; prevSelected: string | null; closedApps: { id: string; status: string; applicationData: unknown }[]; closedInternal: { id: string; status: string }[] };
 
 /** Undo for a Provider staffing acceptance (multi-slot): restores the slot and anything the confirmation closed. */
