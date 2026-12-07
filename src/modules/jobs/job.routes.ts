@@ -38,6 +38,7 @@ router.patch ("/:id/assign-worker",                   asyncHandler(ctrl.assignWo
 router.post  ("/:id/direct-offer",                     asyncHandler(ctrl.sendDirectOffer));
 router.patch ("/:id/decline-offer",                    blockManagedSelfService, asyncHandler(ctrl.declineOffer));
 router.patch ("/:id/undo-offer",                       asyncHandler(ctrl.undoOffer));
+router.patch ("/:id/withdraw-offer",                   asyncHandler(ctrl.withdrawOffer));
 router.patch ("/:id/undo-accept",                      blockManagedSelfService, asyncHandler(ctrl.undoAcceptance));
 router.get   ("/:id/rosterable-workers",              asyncHandler(ctrl.listRosterableWorkers));
 router.patch ("/:id/confirm-assignment",              blockManagedSelfService, asyncHandler(ctrl.confirmAssignment));
@@ -56,6 +57,7 @@ router.patch ("/:id/assignments/:assignmentId/status", asyncHandler(assignmentCt
 // ── Applications ───────────────────────────────────────────────────────────
 router.post  ("/:id/apply",                           blockManagedSelfService, asyncHandler(ctrl.applyToJob));
 router.get   ("/:id/applications",                    asyncHandler(ctrl.listApplications));
+router.post  ("/:id/concerns",                         asyncHandler(ctrl.raiseConcern));
 router.get   ("/:id/applications/:appId/documents",   asyncHandler(ctrl.listApplicantDocuments));
 router.get   ("/:id/applications/:appId/documents/:documentId/view", asyncHandler(ctrl.viewApplicantDocument));
 router.patch ("/:id/applications/:appId/select",      asyncHandler(ctrl.selectApplicant));

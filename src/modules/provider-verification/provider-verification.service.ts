@@ -4,6 +4,40 @@
 import { prisma } from "../../lib/prisma";
 import { notify } from "../../lib/notify";
 import { ApiError, BadRequestError, NotFoundError } from "../../lib/errors";
+import { categoryLabel, registrationCategoryFor } from "../../lib/provider-categories";
+
+// Booking flow v3 Part B: NDIA-managed, mixed and to-discuss funding need a self-declared NDIS registration.
+export const NDIA_RULE_FUNDING_TYPES = ["NDIA_MANAGED", "MIXED", "DISCUSS"] as const;
+
+export type NdiaJob = { fundingType: string | null; category: string | null; scheduledEndAt: Date };
+export type NdiaProfile = { ndisRegistered: boolean; registeredSupports: unknown; registrationExpiryDate: Date | null };
+
+/** Pure rule, so job lists can compute `ndiaEligible` from one profile read. Support Workers are never checked. */
+export function ndiaEligibility(profile: NdiaProfile | null, job: NdiaJob): { eligible: boolean; reason: string | null } {
+  if (!job.fundingType || !(NDIA_RULE_FUNDING_TYPES as readonly string[]).includes(job.fundingType)) return { eligible: true, reason: null };
+  const need = registrationCategoryFor(job.category);
+  const fundingNote = job.fundingType === "NDIA_MANAGED" ? "This request uses NDIA-managed funding." : "This request may use NDIA-managed funding.";
+  if (!profile?.ndisRegistered) {
+    return { eligible: false, reason: `${fundingNote} Add your NDIS provider registration in your profile to respond.` };
+  }
+  const supports = Array.isArray(profile.registeredSupports) ? profile.registeredSupports : [];
+  if (!need || !supports.includes(need)) {
+    return { eligible: false, reason: `${fundingNote} Add ${need ? categoryLabel(need) : "this support"} to your NDIS registered supports in your profile to respond.` };
+  }
+  if (profile.registrationExpiryDate && profile.registrationExpiryDate <= job.scheduledEndAt) {
+    return { eligible: false, reason: "Your NDIS registration expires before this shift ends. Update your registration expiry date in your profile to respond." };
+  }
+  return { eligible: true, reason: null };
+}
+
+export async function assertNdiaEligible(providerUserId: string, job: NdiaJob): Promise<void> {
+  const profile = await prisma.providerProfile.findUnique({
+    where:  { userId: providerUserId },
+    select: { ndisRegistered: true, registeredSupports: true, registrationExpiryDate: true },
+  });
+  const result = ndiaEligibility(profile, job);
+  if (!result.eligible) throw new ApiError(403, "NOT_ELIGIBLE", result.reason ?? "Not eligible for this NDIA-managed request.");
+}
 
 export const BUSINESS_REVIEW_RESULTS = ["VERIFIED", "MORE_INFO_NEEDED", "UNABLE_TO_VERIFY"] as const;
 export type BusinessReviewResult = (typeof BUSINESS_REVIEW_RESULTS)[number];

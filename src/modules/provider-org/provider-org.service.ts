@@ -143,7 +143,7 @@ export async function updateBranch(providerUserId: string, branchId: string, inp
   if (data.isActive === false && branch.isActive) {
     // Doc P15: deactivating a Branch with active work needs its ownership handled first; history stays.
     const [requests, people] = await Promise.all([
-      prisma.supportRequest.count({ where: { branchId, status: { in: ["OPEN", "ASSIGNED", "IN_PROGRESS"] }, scheduledStartAt: { gt: new Date() } } }),
+      prisma.supportRequest.count({ where: { branchId, status: { in: ["OPEN", "OFFERED", "ASSIGNED", "IN_PROGRESS"] }, scheduledStartAt: { gt: new Date() } } }),
       prisma.providerTeamMember.count({ where: { branchId, removedAt: null } }),
     ]);
     if (requests + people > 0) {
@@ -155,7 +155,7 @@ export async function updateBranch(providerUserId: string, branchId: string, inp
       const target = await prisma.providerBranch.findUnique({ where: { id: transferToBranchId } });
       if (!target || target.providerUserId !== providerUserId || !target.isActive) throw new BadRequestError("Choose an active Branch of your organisation to transfer to.");
       await prisma.$transaction([
-        prisma.supportRequest.updateMany({ where: { branchId, status: { in: ["OPEN", "ASSIGNED", "IN_PROGRESS"] }, scheduledStartAt: { gt: new Date() } }, data: { branchId: transferToBranchId } }),
+        prisma.supportRequest.updateMany({ where: { branchId, status: { in: ["OPEN", "OFFERED", "ASSIGNED", "IN_PROGRESS"] }, scheduledStartAt: { gt: new Date() } }, data: { branchId: transferToBranchId } }),
         prisma.providerTeamMember.updateMany({ where: { branchId, removedAt: null }, data: { branchId: transferToBranchId } }),
       ]);
     }

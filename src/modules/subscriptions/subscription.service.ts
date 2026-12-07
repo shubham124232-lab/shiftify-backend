@@ -454,6 +454,10 @@ export async function getActiveProviderOrgCaps(providerUserId: string): Promise<
 
 export const INTRODUCTORY_ACTION_LIMIT = 10;
 
+// Booking flow v3 (decision 8): responding costs a free introductory action. Set to false to make responses free
+// without touching the deduction code; when false, applyToJob() skips the allowance check and the deduction entirely.
+export const RESPONSES_USE_FREE_ACTIONS = true;
+
 export async function introductoryActionsUsed(userId: string, role: UserRole): Promise<number> {
   if (role === "SUPPORT_WORKER") {
     return (await prisma.workerProfile.findUnique({ where: { userId }, select: { introductoryActionsUsed: true } }))?.introductoryActionsUsed ?? 0;

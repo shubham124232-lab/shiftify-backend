@@ -32,6 +32,7 @@ interface Res { status: number; body: any }
 async function req(method: string, path: string, body?: unknown, token?: string): Promise<Res> {
   try {
     const r = await fetch(BASE + path, {
+      signal: AbortSignal.timeout(20000), // a stalled request fails fast instead of hanging the run
       method,
       headers: {
         "Content-Type": "application/json",
@@ -52,6 +53,10 @@ const data = (r: Res) => r.body?.data ?? r.body;
 const errCode = (r: Res) => r.body?.error?.code;
 
 // ─── Actors ───────────────────────────────────────────────────────────────────
+
+// Test-setup only: links a worker to a Provider and reads or moves booking state. The checks themselves go through HTTP.
+import { prisma } from "../src/lib/prisma";
+import { remindUnassignedProviderBookings } from "../src/modules/jobs/job.service";
 
 interface Actor { token: string; id?: string; email: string; phone: string; devCode?: string }
 const actors: Record<string, Actor> = {};
@@ -127,6 +132,7 @@ async function submitRequiredDocs(a: Actor, role: string, tag: string): Promise<
       method: "POST",
       headers: { Authorization: `Bearer ${a.token}` },
       body: form,
+      signal: AbortSignal.timeout(20000),
     });
     if (r.status !== 201) allOk = false;
   }
@@ -151,6 +157,42 @@ async function ensureWorker(): Promise<Actor> {
   await submitRequiredDocs(a, "SUPPORT_WORKER", "worker");
   await activate(a, "worker", "WORKER_BASIC", "SUPPORT_WORKER");
   actors.worker = a;
+  return a;
+}
+
+async function makeWorker(tag: string): Promise<Actor> {
+  const a = (await register("SUPPORT_WORKER", tag))!;
+  await verifyPhone(a, tag);
+  await workerProfile(a, tag);
+  await submitRequiredDocs(a, "SUPPORT_WORKER", tag);
+  await activate(a, tag, "WORKER_BASIC", "SUPPORT_WORKER");
+  return a;
+}
+
+// A random ABN that passes the ABN checksum. Each Provider needs its own (ABNs are unique).
+function validAbn(): string {
+  const w = [10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19];
+  for (;;) {
+    const d = Array.from({ length: 11 }, () => Math.floor(Math.random() * 10));
+    d[0] = 1 + Math.floor(Math.random() * 9);
+    const sum = d.reduce((s, v, i) => s + (i === 0 ? v - 1 : v) * w[i], 0);
+    if (sum % 89 === 0) return d.join("");
+  }
+}
+
+// Provider with a self-declared NDIS registration (Part B). Supports and expiry drive the NDIA rule.
+async function makeProvider(tag: string, supports: string[], expiry: string | null = null, ndis = true): Promise<Actor> {
+  const a = (await register("PROVIDER", tag))!;
+  await verifyPhone(a, tag);
+  await req("PATCH", "/users/me", { defaultSuburb: "Parramatta", defaultState: "NSW" }, a.token);
+  const r = await req("POST", "/users/me/profile/provider", {
+    businessName: `Smoke ${tag}`, abn: validAbn(), ndisRegistered: ndis,
+    ndisProviderNumber: ndis ? "4-SMOKE01" : undefined, coreServices: ["PERSONAL_CARE"],
+    registeredSupports: supports, registrationExpiryDate: expiry, registrationDeclaration: true,
+  }, a.token);
+  report(r.status === 200, `provider profile ${tag}`, JSON.stringify(r.body).slice(0, 150));
+  await submitRequiredDocs(a, "PROVIDER", tag);
+  await activate(a, tag, "PROVIDER_FREE", "PROVIDER");
   return a;
 }
 
@@ -406,6 +448,184 @@ const sections: Record<string, () => Promise<void>> = {
     const rr = await req("POST", `/jobs/${jid}/apply`, { note: "gate", applicationData: { connectAcknowledgement: true } }, g.token);
     report(rr.status === 403 && errCode(rr) === "SUBSCRIPTION_REQUIRED",
       "unsubscribed worker blocked (SUBSCRIPTION_REQUIRED)", `status=${rr.status} code=${errCode(rr)}`);
+  },
+
+  // Booking flow v3 cases reachable without a Provider account. Not covered here (need a Provider profile,
+  // a timed job or the cron): NDIA rule (3), Provider accept with no worker (6), assign and swap (7),
+  // reminder cron (8), concern (10), the RESPONSES_USE_FREE_ACTIONS flag (12), dual-role path (13).
+  async booking() {
+    const p = await ensureParticipant();
+    const w = await ensureWorker();
+    const w2 = await makeWorker("work2");
+
+    // Case 1: empty-body respond on the posted terms.
+    const jbody = jobBody("Booking responses");
+    const jr = await req("POST", "/jobs", jbody, p.token);
+    const jid = (data(jr).job ?? data(jr)).id as string;
+    const ar = await req("POST", `/jobs/${jid}/apply`, {}, w.token);
+    const app1 = data(ar).application ?? data(ar);
+    report(ar.status === 201 && app1?.applicationData?.responseType === "POSTED_TERMS",
+      "empty-body respond uses posted terms (SW)", `status=${ar.status} body=${JSON.stringify(ar.body).slice(0, 160)}`);
+
+    // Case 2: details with shorter hours -> PARTIAL for a Support Worker.
+    const start = Date.parse(jbody.scheduledStartAt);
+    const end = Date.parse(jbody.scheduledEndAt);
+    const pr = await req("POST", `/jobs/${jid}/apply`, {
+      note: "Can do the core hours", proposedRate: 52,
+      proposedStartAt: new Date(start + 10 * 60000).toISOString(), proposedEndAt: new Date(end - 10 * 60000).toISOString(),
+    }, w2.token);
+    const app2 = data(pr).application ?? data(pr);
+    report(pr.status === 201 && app2?.applicationData?.availability === "PARTIAL" && app2?.applicationData?.responseType === "WITH_DETAILS",
+      "SW details with shorter hours is PARTIAL", `status=${pr.status} body=${JSON.stringify(pr.body).slice(0, 160)}`);
+
+    // Case 9: message privacy. A message to worker 1's pair is not visible to worker 2.
+    const secret = `pair-only-${SUF}`;
+    const msg = await req("POST", `/jobs/${jid}/messages`, { body: secret, counterpartUserId: w.id }, p.token);
+    report(msg.status === 201, "poster messages one responder's pair", `status=${msg.status} ${JSON.stringify(msg.body).slice(0, 160)}`);
+    const w2Msgs = await req("GET", `/jobs/${jid}/messages`, undefined, w2.token);
+    const w2List: any[] = data(w2Msgs).messages ?? data(w2Msgs) ?? [];
+    report(!JSON.stringify(w2List).includes(secret), "applicant B can't read applicant A's thread", `status=${w2Msgs.status}`);
+
+    // Case 11: paged, counted response list.
+    const list = await req("GET", `/jobs/${jid}/applications?page=1&pageSize=1`, undefined, p.token);
+    const d = data(list);
+    report(list.status === 200 && d.total === 2 && (d.applications ?? []).length === 1 && d.pageSize === 1,
+      "response list paginates with total", `status=${list.status} total=${d.total}`);
+
+    // Cases 4 and 5 on a second job: offer carries final terms, accept copies them, undo returns to OPEN.
+    const jr2 = await req("POST", "/jobs", jobBody("Booking offer terms"), p.token);
+    const jid2 = (data(jr2).job ?? data(jr2)).id as string;
+    const a2 = await req("POST", `/jobs/${jid2}/apply`, {}, w.token);
+    const appId2 = (data(a2).application ?? data(a2)).id as string;
+    const sendOffer = await req("PATCH", `/jobs/${jid2}/applications/${appId2}/select`,
+      { offerRate: 60, offerStartAt: new Date(start).toISOString(), offerEndAt: new Date(start + 2 * 3600000).toISOString() }, p.token);
+    report(sendOffer.status === 200 && (data(sendOffer).job ?? data(sendOffer)).status === "OFFERED",
+      "send offer sets OFFERED with final terms", `status=${sendOffer.status} ${JSON.stringify(sendOffer.body).slice(0, 160)}`);
+
+    const undo = await req("PATCH", `/jobs/${jid2}/undo-offer`, { appId: appId2 }, p.token);
+    const afterUndo = await req("GET", `/jobs/${jid2}`, undefined, p.token);
+    report(undo.status === 200 && (data(afterUndo).job ?? data(afterUndo)).status === "OPEN",
+      "undo offer returns request to OPEN", `undo=${undo.status} after=${(data(afterUndo).job ?? data(afterUndo)).status}`);
+
+    await req("PATCH", `/jobs/${jid2}/applications/${appId2}/select`,
+      { offerRate: 60, offerStartAt: new Date(start).toISOString(), offerEndAt: new Date(start + 2 * 3600000).toISOString() }, p.token);
+    const accept = await req("PATCH", `/jobs/${jid2}/confirm-assignment`, {}, w.token);
+    const after = await req("GET", `/jobs/${jid2}`, undefined, p.token);
+    const booked = data(after).job ?? data(after);
+    report(accept.status === 200 && booked.status === "ASSIGNED" && Number(booked.totalHours) === 2 && Number(booked.budgetPerHour) === 60,
+      "accept copies offer hours and rate to the booking", `status=${accept.status} booking=${booked?.status} hours=${booked?.totalHours} rate=${booked?.budgetPerHour}`);
+
+    // Case 3: NDIA-managed rule. Providers need a matching, unexpired self-declared registration; Support Workers are never blocked.
+    const jn = await req("POST", "/jobs", { ...jobBody("NDIA rule"), category: "COMMUNITY_ACCESS", fundingType: "NDIA_MANAGED" }, p.token);
+    const jnid = (data(jn).job ?? data(jn)).id as string;
+    const notReg = await makeProvider("provnotreg", [], null, false);
+    const wrong = await makeProvider("provwrong", ["PERSONAL_CARE"]);
+    const expired = await makeProvider("provexp", ["COMMUNITY_ACCESS"], "2020-01-01");
+    const ok = await makeProvider("provok", ["COMMUNITY_ACCESS"]);
+    const blocked = (r: Res) => r.status === 403 && JSON.stringify(r.body).includes("NOT_ELIGIBLE");
+    const rNot = await req("POST", `/jobs/${jnid}/apply`, {}, notReg.token);
+    const rWrong = await req("POST", `/jobs/${jnid}/apply`, {}, wrong.token);
+    const rExp = await req("POST", `/jobs/${jnid}/apply`, {}, expired.token);
+    report(blocked(rNot) && blocked(rWrong) && blocked(rExp), "NDIA rule blocks unregistered, wrong-support and expired Providers at respond",
+      `not=${rNot.status} wrong=${rWrong.status} expired=${rExp.status}`);
+    const rOk = await req("POST", `/jobs/${jnid}/apply`, {}, ok.token);
+    report(rOk.status === 201, "matching self-declared Provider can respond", `status=${rOk.status} ${JSON.stringify(rOk.body).slice(0, 160)}`);
+    const rSw = await req("POST", `/jobs/${jnid}/apply`, {}, w.token);
+    report(rSw.status === 201, "Support Worker is not blocked by the NDIA rule", `status=${rSw.status} ${JSON.stringify(rSw.body).slice(0, 160)}`);
+
+    // Provider path: a Provider accepts with no worker (case 6), then a worker is assigned and swapped (case 7).
+    const pbody = jobBody("Provider path");
+    const pj = data(await req("POST", "/jobs", pbody, p.token));
+    const pjId = (pj.job ?? pj).id as string;
+    const pStart = pbody.scheduledStartAt;
+    const pEnd = pbody.scheduledEndAt;
+    const prov = await makeProvider("provflow", ["PERSONAL_CARE"]);
+    const pApp = data(await req("POST", `/jobs/${pjId}/apply`, {}, prov.token));
+    const pAppId = (pApp.application ?? pApp).id as string;
+    const pSel = await req("PATCH", `/jobs/${pjId}/applications/${pAppId}/select`,
+      { offerRate: 58, offerStartAt: pStart, offerEndAt: pEnd }, p.token);
+    const pAccept = await req("PATCH", `/jobs/${pjId}/confirm-assignment`, {}, prov.token);
+    const pGet = await req("GET", `/jobs/${pjId}`, undefined, prov.token);
+    const pBooked = data(pGet).job ?? data(pGet);
+    report(pSel.status === 200 && pAccept.status === 200 && pBooked.status === "ASSIGNED" && !!pBooked.workerConfirmedAt && pBooked.assignedWorkerUserId == null,
+      "Provider accepts with no worker: confirmed, worker to be assigned",
+      `select=${pSel.status} accept=${pAccept.status} status=${pBooked.status} worker=${pBooked.assignedWorkerUserId}`);
+
+    const w3 = (await makeWorker("provw3"))!;
+    const w4 = (await makeWorker("provw4"))!;
+    // Managed team members: link to the Provider directly (team onboarding is outside this suite).
+    await prisma.user.update({ where: { id: w3.id! }, data: { parentUserId: prov.id! } });
+    await prisma.user.update({ where: { id: w4.id! }, data: { parentUserId: prov.id! } });
+    const assign1 = await req("PATCH", `/jobs/${pjId}/assign-worker`, { workerUserId: w3.id }, prov.token);
+    const afterAssign = data(await req("GET", `/jobs/${pjId}`, undefined, prov.token));
+    report(assign1.status === 200 && (afterAssign.job ?? afterAssign).assignedWorkerUserId === w3.id,
+      "Provider assigns a worker after confirmation", `status=${assign1.status} ${JSON.stringify(assign1.body).slice(0, 160)}`);
+
+    // Clash: w3 is already on pjob at the same hours, so a second confirmed booking can't take w3.
+    const qj = data(await req("POST", "/jobs", { ...jobBody("Clash check"), scheduledStartAt: pStart, scheduledEndAt: pEnd }, p.token));
+    const qjId = (qj.job ?? qj).id as string;
+    const qApp = data(await req("POST", `/jobs/${qjId}/apply`, {}, prov.token));
+    await req("PATCH", `/jobs/${qjId}/applications/${(qApp.application ?? qApp).id}/select`, { offerRate: 58, offerStartAt: pStart, offerEndAt: pEnd }, p.token);
+    await req("PATCH", `/jobs/${qjId}/confirm-assignment`, {}, prov.token);
+    const clash = await req("PATCH", `/jobs/${qjId}/assign-worker`, { workerUserId: w3.id }, prov.token);
+    report(clash.status >= 400, "assigning a worker with an overlapping booking is rejected", `status=${clash.status} ${JSON.stringify(clash.body).slice(0, 160)}`);
+
+    // Swap before the shift: w3 out, w4 in. Notifications are push-only, so they are not checked here.
+    const swap = await req("PATCH", `/jobs/${pjId}/assign-worker`, { workerUserId: w4.id }, prov.token);
+    const afterSwap = data(await req("GET", `/jobs/${pjId}`, undefined, prov.token));
+    report(swap.status === 200 && (afterSwap.job ?? afterSwap).assignedWorkerUserId === w4.id && (afterSwap.job ?? afterSwap).status === "ASSIGNED",
+      "swap keeps the booking confirmed and moves the worker", `status=${swap.status} ${JSON.stringify(swap.body).slice(0, 160)}`);
+
+    // Case 8: reminder cron. Routine band: Provider reminded 24h after confirmation; poster alerted 24h before start.
+    const rj = data(await req("POST", "/jobs", jobBody("Reminder check"), p.token));
+    const rjId = (rj.job ?? rj).id as string;
+    const rApp = data(await req("POST", `/jobs/${rjId}/apply`, {}, prov.token));
+    await req("PATCH", `/jobs/${rjId}/applications/${(rApp.application ?? rApp).id}/select`,
+      { offerRate: 58, offerStartAt: pStart, offerEndAt: pEnd }, p.token);
+    const rAccept = await req("PATCH", `/jobs/${rjId}/confirm-assignment`, {}, prov.token);
+    const rRow = await prisma.supportRequest.findUnique({ where: { id: rjId }, select: { workerConfirmedAt: true, scheduledStartAt: true } });
+    const sentKeys = async () => {
+      const a = await prisma.jobApplication.findUnique({ where: { jobId_applicantUserId: { jobId: rjId, applicantUserId: prov.id! } }, select: { applicationData: true } });
+      return ((a?.applicationData as { unassignedReminders?: { sentKeys?: string[] } } | null)?.unassignedReminders?.sentKeys ?? []) as string[];
+    };
+    if (rAccept.status === 200 && rRow?.workerConfirmedAt) {
+      const confirmedMs = rRow.workerConfirmedAt.getTime();
+      const startMs = rRow.scheduledStartAt.getTime();
+      await remindUnassignedProviderBookings(new Date(confirmedMs + 25 * 3600000));
+      const first = await sentKeys();
+      await remindUnassignedProviderBookings(new Date(confirmedMs + 25 * 3600000));
+      const second = await sentKeys();
+      report(first.includes("p-after-1440") && second.length === first.length,
+        "Provider gets the 24h-after-confirmation reminder once", `keys=${first.join(",")}`);
+      await remindUnassignedProviderBookings(new Date(startMs - 23 * 3600000));
+      const third = await sentKeys();
+      await remindUnassignedProviderBookings(new Date(startMs - 23 * 3600000));
+      const fourth = await sentKeys();
+      report(third.includes("poster-1440") && third.includes("p-before-1440") && fourth.length === third.length,
+        "poster alert and 24h-before reminder fire once", `keys=${third.join(",")}`);
+    } else {
+      report(false, "reminder check booking confirmed", `accept=${rAccept.status}`);
+    }
+
+    // Case 10: concern on a confirmed Provider booking reaches the Provider's pair thread.
+    const concern = await req("POST", `/jobs/${pjId}/concerns`, { category: "SAFETY", message: `Smoke concern ${SUF}` }, p.token);
+    const pThread = await req("GET", `/jobs/${pjId}/messages`, undefined, prov.token);
+    report((concern.status === 200 || concern.status === 201) && JSON.stringify(pThread.body).includes(`Smoke concern ${SUF}`),
+      "concern posts to the Provider's thread", `concern=${concern.status} thread=${pThread.status}`);
+
+    // NDIA rule at offer and accept time (Part B). Registration expires after the Provider applied.
+    const offerProv = await makeProvider("provoffer", ["COMMUNITY_ACCESS"]);
+    const oApp = data(await req("POST", `/jobs/${jnid}/apply`, {}, offerProv.token));
+    await prisma.providerProfile.update({ where: { userId: offerProv.id! }, data: { registrationExpiryDate: new Date("2020-01-01") } });
+    const oSel = await req("PATCH", `/jobs/${jnid}/applications/${(oApp.application ?? oApp).id}/select`, { offerRate: 58 }, p.token);
+    report(blocked(oSel), "NDIA rule blocks an offer to a Provider whose registration has expired", `status=${oSel.status} ${JSON.stringify(oSel.body).slice(0, 160)}`);
+
+    const okApp = data(rOk);
+    const okSel = await req("PATCH", `/jobs/${jnid}/applications/${(okApp.application ?? okApp).id}/select`, { offerRate: 58 }, p.token);
+    await prisma.providerProfile.update({ where: { userId: ok.id! }, data: { registrationExpiryDate: new Date("2020-01-01") } });
+    const nAccept = await req("PATCH", `/jobs/${jnid}/confirm-assignment`, {}, ok.token);
+    report(okSel.status === 200 && blocked(nAccept), "NDIA rule blocks acceptance after the registration expires",
+      `select=${okSel.status} accept=${nAccept.status} ${JSON.stringify(nAccept.body).slice(0, 160)}`);
   },
 };
 
