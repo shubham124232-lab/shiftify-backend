@@ -107,7 +107,10 @@ export async function getIntroductoryAllowance(req: Request, res: Response): Pro
   const role = req.activeRole;
   if (!role) throw new UnauthorizedError("No active role");
   const allowance = await svc.getIntroductoryAllowance(req.user.id, role as UserRole);
-  success(res, { allowance });
+  // Whether a response uses an introductory action: the same rule applyToJob() charges by.
+  const planKey = await svc.getActiveBasePlanKey(req.user.id, role as UserRole);
+  const freeTier = role === "PROVIDER" ? (!planKey || planKey.endsWith("_FREE")) : !!planKey?.endsWith("_FREE");
+  success(res, { allowance: { ...allowance, freeTier } });
 }
 
 // POST /subscriptions/add-on — Available Now / Growth / Speed on top of a paid base plan

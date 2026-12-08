@@ -15,7 +15,7 @@ import { authorityLapsed } from "../../lib/authority";
 import { assertProviderVerified, assertNdiaEligible, ndiaEligibility, NDIA_RULE_FUNDING_TYPES } from "../provider-verification/provider-verification.service";
 import {
   subscriptionGated, getActiveBasePlanKey, hasUnconsumedShiftPass, consumeShiftPass,
-  introductoryActionsUsed, incrementIntroductoryActions, INTRODUCTORY_ACTION_LIMIT, hasActiveAddOn, RESPONSES_USE_FREE_ACTIONS,
+  introductoryActionsUsed, incrementIntroductoryActions, INTRODUCTORY_ACTION_LIMIT, hasActiveAddOn, responsesUseFreeActions,
 } from "../subscriptions/subscription.service";
 import { computeApplicationScore, EXPERIENCE_LEVEL_RANK } from "./job-scoring";
 import {
@@ -55,6 +55,7 @@ import type {
 } from "../../validators/job.schema";
 import { Prisma } from "@prisma/client";
 import { assertCanPostFor } from "../provider-cases/provider-case.service";
+import { assertWorkerInAssignScope, type AssignScope } from "./provider-permissions";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -333,6 +334,7 @@ export async function createJob(
   posterId: string,
   activeRole: UserRole,
   input: CreateJobInput,
+  actorUserId?: string,
 ) {
   if (activeRole !== "PARTICIPANT" && activeRole !== "COORDINATOR" && activeRole !== "PROVIDER") {
     throw new ForbiddenError("Only participants, coordinators and providers can post requests");
@@ -455,6 +457,7 @@ export async function createJob(
   created = await prisma.supportRequest.create({
     data: {
       postedByUserId:       posterId,
+      createdByActorUserId: actorUserId ?? null, // M1: the human who created it (null if unknown)
       clientRequestId:      input.clientRequestId ?? null,
       forParticipantUserId,
       // Step 1
@@ -1177,6 +1180,8 @@ export async function listMyJobs(userId: string, activeRole: UserRole, status?: 
         staffing: isPoster ? staffing.get(rest.id) ?? null : null,
         // Participant workspace (client demo, 5 Nov 2026): one stage label per request for the request-status filter.
         requestStage: isPoster ? participantStage(rest, _count?.applications ?? 0, !!selectedApplicant?.roles.some((r) => r.role === "PROVIDER")) : null,
+        // Server-side ownership for Web (replaces hard-coded own flags): POSTER, DELIVERY (selected or assigned), or APPLIED.
+        viewerRelation: isPoster ? "POSTER" : isMyDelivery ? "DELIVERY" : "APPLIED",
       };
     }),
   };
@@ -1389,6 +1394,8 @@ export async function getJob(jobId: string, userId: string, activeRole: UserRole
     posterPhone,
     staffing,
     ndiaEligible,
+    // The viewer's own response on this job (null if none). Lets the UI show "already applied" instead of Respond.
+    viewerResponseStatus: (await prisma.jobApplication.findUnique({ where: { jobId_applicantUserId: { jobId: job!.id, applicantUserId: userId } }, select: { status: true } }))?.status ?? null,
     myOfferTerms,
     // Who is coming on a confirmed booking (label "Confirmed · [name] is coming").
     bookedWorkerName: await bookedWorkerNameOf(job!, detail),
@@ -1769,6 +1776,7 @@ export async function createReplacementRequest(
   userId: string,
   activeRole: UserRole,
   input: CreateReplacementInput,
+  actorUserId?: string,
 ) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
@@ -1789,7 +1797,7 @@ export async function createReplacementRequest(
   });
   if (input.budgetPerHour !== undefined) data.budgetPerHour = input.budgetPerHour;
 
-  const created = await prisma.supportRequest.create({ data });
+  const created = await prisma.supportRequest.create({ data: { ...data, createdByActorUserId: actorUserId ?? null } });
   if (!input.asDraft) await chargePostingAction(userId, activeRole, created.id, shiftPassToConsume, job!.visibilityTarget);
 
   void notifyMatchingSavedSearches({
@@ -1869,7 +1877,7 @@ export async function rebroadcastJob(jobId: string, userId: string) {
 // them to review/adjust and publish — unlike createReplacementRequest above,
 // this isn't limited to cancelled jobs.
 
-export async function duplicateJob(jobId: string, userId: string) {
+export async function duplicateJob(jobId: string, userId: string, actorUserId?: string) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
   if (job!.postedByUserId !== userId) throw new ForbiddenError("Only the original poster can repeat this request");
@@ -1882,6 +1890,7 @@ export async function duplicateJob(jobId: string, userId: string) {
   return prisma.supportRequest.create({
     data: {
       ...data,
+      createdByActorUserId: actorUserId ?? null, // M1: the human who made the copy (null if unknown)
       addressLine: null,
       responsePreferences: { ...keptPrefs, repostReview: { dates: true, authority: true, address: true, copiedFrom: job!.id } } as Prisma.InputJsonValue,
     },
@@ -1934,7 +1943,7 @@ export async function getJobActivity(jobId: string, userId: string) {
     await assertCoordinatorPermission(userId, job.forParticipantUserId, "canViewInfo");
   }
 
-  const events: { type: string; at: Date; name: string | null }[] = [];
+  const events: { type: string; at: Date; name: string | null; category?: string }[] = [];
   const add = (type: string, at: Date | null, name: string | null = null) => {
     if (at) events.push({ type, at, name });
   };
@@ -1953,6 +1962,13 @@ export async function getJobActivity(jobId: string, userId: string) {
   add("COMPLETION_CONFIRMED", job.confirmedAt);
   add("CANCELLED", job.cancelledAt);
   add("CLOSED", job.closedAt);
+  // Concerns: category and timestamp only. The private message body is never returned in activity.
+  const concerns = await prisma.jobMessage.findMany({
+    where:   { jobId, concernCategory: { not: null } },
+    select:  { createdAt: true, concernCategory: true },
+    orderBy: { createdAt: "asc" },
+  });
+  for (const c of concerns) events.push({ type: "CONCERN_RAISED", at: c.createdAt, name: null, category: String(c.concernCategory) });
   return events.sort((a, b) => a.at.getTime() - b.at.getTime());
 }
 
@@ -2067,7 +2083,7 @@ export async function applyToJob(
   // the first Connect to it was already counted.
   const priorConnect = (await prisma.jobApplication.count({ where: { jobId, applicantUserId: applicantId } })) > 0;
   const freeTier = activeRole === "PROVIDER" ? (!applicantPlanKey || applicantPlanKey.endsWith("_FREE")) : !!applicantPlanKey?.endsWith("_FREE");
-  if (RESPONSES_USE_FREE_ACTIONS && !invitedToJob && !priorConnect && freeTier) {
+  if (responsesUseFreeActions() && !invitedToJob && !priorConnect && freeTier) {
     const introUsed = await introductoryActionsUsed(applicantId, activeRole);
     if (introUsed >= INTRODUCTORY_ACTION_LIMIT) {
       if (!(await hasUnconsumedShiftPass(applicantId, activeRole))) {
@@ -2136,7 +2152,8 @@ export async function applyToJob(
   const existing = await prisma.jobApplication.findUnique({
     where: { jobId_applicantUserId: { jobId, applicantUserId: applicantId } },
   });
-  if (existing && existing.status !== "WITHDRAWN") {
+  // A response stays open until the poster rejects it (DECLINED) or the applicant withdraws; then they may respond again.
+  if (existing && existing.status !== "WITHDRAWN" && existing.status !== "DECLINED") {
     throw new ConflictError("You have already applied to this job");
   }
 
@@ -2209,7 +2226,7 @@ export async function applyToJob(
         },
       });
 
-  if (RESPONSES_USE_FREE_ACTIONS && isNewConnect && !priorConnect && !invitedToJob && applicantPlanKey?.endsWith("_FREE")) {
+  if (responsesUseFreeActions() && isNewConnect && !priorConnect && !invitedToJob && applicantPlanKey?.endsWith("_FREE")) {
     if (shiftPassToConsume) {
       await consumeShiftPass(applicantId, activeRole, jobId);
     } else {
@@ -2701,6 +2718,7 @@ export async function assignWorker(
   jobId: string,
   providerId: string,
   input: AssignWorkerInput,
+  scope?: AssignScope,
 ) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
@@ -2733,6 +2751,9 @@ export async function assignWorker(
     throw new BadRequestError("That worker's setup isn't finished yet — activate them from the Team page first.");
   }
 
+  // M2 / approved rules: Branch Manager and Workforce assign only workers linked to their authorised branches.
+  // Owner and ADMINISTRATOR may assign any organisation worker, linked or not.
+  await assertWorkerInAssignScope(providerOrgId, worker.id, scope, "That worker isn't linked to one of your branches, so you can't assign them.");
   const missingDocs = await missingRequiredDocs(worker.id, "SUPPORT_WORKER");
   if (missingDocs.length > 0) {
     throw new ForbiddenError(
@@ -3065,7 +3086,7 @@ export function offerRespondBy(job: { status: JobStatus; selectedAt: Date | null
 }
 
 /** Employees a Provider can roster onto this request, best match first. */
-export async function listRosterableWorkers(jobId: string, providerId: string) {
+export async function listRosterableWorkers(jobId: string, providerId: string, scope?: AssignScope) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
   if (job!.selectedApplicantUserId !== providerId) throw new ForbiddenError("Only the Provider this offer was sent to can see its eligible workers.");
@@ -3074,8 +3095,16 @@ export async function listRosterableWorkers(jobId: string, providerId: string) {
     select: { id: true, name: true },
     orderBy: { name: "asc" },
   });
+  // M2: Branch Manager and Workforce only see workers linked to their branches as eligible.
+  const linkedIds = scope && !scope.allBranches
+    ? new Set((await prisma.providerWorkerLink.findMany({
+        where: { providerUserId: providerId, removedAt: null, branchId: { in: scope.branchIds } },
+        select: { workerUserId: true },
+      })).map((l) => l.workerUserId))
+    : null;
   const rows = await Promise.all(team.map(async (w) => {
     const reasons: string[] = [];
+    if (linkedIds && !linkedIds.has(w.id)) reasons.push("Not linked to one of your branches");
     const missing = await missingRequiredDocs(w.id, "SUPPORT_WORKER");
     if (missing.length) reasons.push(`Documents needed: ${missing.join("; ")}`);
     try { await assertWorkerFreeAndEligible(w.id, "SUPPORT_WORKER", job!, w.name); }
@@ -3086,7 +3115,7 @@ export async function listRosterableWorkers(jobId: string, providerId: string) {
   return { workers: rows, bestMatchId: rows.find((r) => r.eligible)?.id ?? null, respondBy: offerRespondBy(job!) };
 }
 
-export async function confirmAssignment(jobId: string, userId: string, input: { workerUserId?: string; rosterAuthorityConfirmed?: boolean; handoverConfirmed?: boolean } = {}) {
+export async function confirmAssignment(jobId: string, userId: string, input: { workerUserId?: string; rosterAuthorityConfirmed?: boolean; handoverConfirmed?: boolean } = {}, scope?: AssignScope) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
   if (isProviderStaffing(job!) && job!.status === "OPEN") {
@@ -3126,6 +3155,7 @@ export async function confirmAssignment(jobId: string, userId: string, input: { 
       const worker = await prisma.user.findUnique({ where: { id: input.workerUserId }, include: { roles: true } });
       if (!worker) throw new NotFoundError("Worker not found");
       if (worker.parentUserId !== userId) throw new ForbiddenError("You can only assign an employee from your own team. Independent workers accept offers themselves.");
+      await assertWorkerInAssignScope(userId, worker.id, scope, "That worker isn't linked to one of your branches, so you can't assign them.");
       if (!worker.roles.some((r) => r.role === "SUPPORT_WORKER")) throw new BadRequestError("That user is not a support worker");
       if (worker.status !== "ACTIVE") throw new BadRequestError("That worker's setup isn't finished yet — activate them from the Team page first.");
       const missingDocs = await missingRequiredDocs(worker.id, "SUPPORT_WORKER");
@@ -3806,10 +3836,28 @@ async function resolveMessageThread(jobId: string, userId: string, requested?: s
   return { job: job!, posterSide, counterpartUserId: userId };
 }
 
+// Thread party check (approved D-d / F1): the caller must be on the request in some way. Non-party sees 404.
+async function assertThreadParty(job: { id: string; postedByUserId: string; forParticipantUserId: string | null; selectedApplicantUserId: string | null; assignedWorkerUserId: string | null }, userId: string) {
+  const isParty =
+    job.postedByUserId === userId ||
+    job.forParticipantUserId === userId ||
+    job.selectedApplicantUserId === userId ||
+    job.assignedWorkerUserId === userId ||
+    !!(await prisma.jobApplication.findUnique({ where: { jobId_applicantUserId: { jobId: job.id, applicantUserId: userId } }, select: { id: true } }));
+  if (!isParty) throw new NotFoundError("Job not found");
+}
+
 export async function sendMessage(jobId: string, senderId: string, input: SendMessageInput) {
-  const { job, counterpartUserId } = await resolveMessageThread(jobId, senderId, input.counterpartUserId);
+  const { job, counterpartUserId, posterSide } = await resolveMessageThread(jobId, senderId, input.counterpartUserId);
   if (!counterpartUserId) {
     throw new BadRequestError("Choose which responder this message is for (counterpartUserId).");
+  }
+  // D-d: a declined or withdrawn applicant keeps read access to its history but cannot send new messages.
+  if (!posterSide) {
+    const own = await prisma.jobApplication.findUnique({ where: { jobId_applicantUserId: { jobId, applicantUserId: senderId } }, select: { status: true } });
+    if (own && ["DECLINED", "WITHDRAWN"].includes(own.status)) {
+      throw new ForbiddenError("This application is closed. You can still read this conversation, but you can't send new messages.");
+    }
   }
   await assertCoordinatorJobPermission(job, senderId, "canMessage");
 
@@ -3828,18 +3876,24 @@ export async function sendMessage(jobId: string, senderId: string, input: SendMe
   });
 }
 
-export async function getMessages(jobId: string, userId: string, withUserId?: string) {
+export async function getMessages(jobId: string, userId: string, withUserId?: string, activeRole?: UserRole) {
   const { counterpartUserId, posterSide } = await resolveMessageThread(jobId, userId, withUserId);
+  // F2 / D-c: a Provider poster never gets every applicant's conversation in one response. One pair per request.
+  if (posterSide && activeRole === "PROVIDER" && !withUserId) {
+    throw new BadRequestError("Choose which applicant this conversation is with (counterpartUserId).");
+  }
   // Poster side with no single responder picked sees its own conversations side by side
   // (each message carries counterpartUserId). A responder is always limited to their own pair.
   const where = !posterSide || counterpartUserId
     ? { jobId, counterpartUserId }
     : { jobId };
-  return prisma.jobMessage.findMany({
+  const msgs = await prisma.jobMessage.findMany({
     where,
     orderBy: { createdAt: "asc" },
     include: { sender: { select: { id: true, name: true, avatarUrl: true } } },
   });
+  // Additive: Web pages read a flat senderName, matching the thread list's lastMessage shape.
+  return msgs.map((m) => ({ ...m, senderName: m.sender.name }));
 }
 
 // Messages a user may see: the poster side sees every pair on its job; anyone else only their own pair.
@@ -3860,6 +3914,7 @@ function visibleMessageWhere(userId: string) {
 export async function markThreadRead(jobId: string, userId: string) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
+  await assertThreadParty(job!, userId);
   return prisma.jobMessageThreadState.upsert({
     where:  { userId_jobId: { userId, jobId } },
     create: { userId, jobId, lastReadAt: new Date() },
@@ -3870,6 +3925,7 @@ export async function markThreadRead(jobId: string, userId: string) {
 export async function archiveThread(jobId: string, userId: string, archived: boolean) {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
   requireJob(job, jobId);
+  await assertThreadParty(job!, userId);
   return prisma.jobMessageThreadState.upsert({
     where:  { userId_jobId: { userId, jobId } },
     create: { userId, jobId, archived },
@@ -3887,6 +3943,7 @@ export async function listMessageThreads(
   includeArchived: boolean,
 ) {
   const where = await buildMyJobsWhere(userId, activeRole);
+  const providerPosterView = activeRole === "PROVIDER";
 
   const rawJobs = await prisma.supportRequest.findMany({
     where:   where as any,
@@ -3960,12 +4017,14 @@ export async function listMessageThreads(
         postedByRoleLabel: posterLabel,
         counterpartRoleLabels,
         postedAt:    createdAt,
+        // F6 / D-c: a Provider poster sees each applicant's conversation only when it opens that pair.
+        // The list shows no preview text from another applicant's conversation.
         lastMessage: lastMessage
           ? {
               id:         lastMessage.id,
               senderId:   lastMessage.sender.id,
-              senderName: lastMessage.sender.name,
-              body:       lastMessage.body,
+              senderName: providerPosterView && postedByUserId === userId && lastMessage.sender.id !== userId ? null : lastMessage.sender.name,
+              body:       providerPosterView && postedByUserId === userId && lastMessage.sender.id !== userId ? null : lastMessage.body,
               createdAt:  lastMessage.createdAt,
             }
           : null,

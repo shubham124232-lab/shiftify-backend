@@ -454,9 +454,10 @@ export async function getActiveProviderOrgCaps(providerUserId: string): Promise<
 
 export const INTRODUCTORY_ACTION_LIMIT = 10;
 
-// Booking flow v3 (decision 8): responding costs a free introductory action. Set to false to make responses free
-// without touching the deduction code; when false, applyToJob() skips the allowance check and the deduction entirely.
-export const RESPONSES_USE_FREE_ACTIONS = true;
+// Booking flow v3 (decision 8): responding costs a free introductory action. Set RESPONSES_USE_FREE_ACTIONS=false
+// to make responses free without touching the deduction code; then applyToJob() skips the allowance check and the
+// deduction entirely. Unset (the default) keeps it on.
+export const responsesUseFreeActions = () => process.env.RESPONSES_USE_FREE_ACTIONS !== "false";
 
 export async function introductoryActionsUsed(userId: string, role: UserRole): Promise<number> {
   if (role === "SUPPORT_WORKER") {

@@ -197,8 +197,11 @@ async function makeProvider(tag: string, supports: string[], expiry: string | nu
 }
 
 function jobBody(title: string) {
-  const start = new Date(Date.now() + 72 * 3600 * 1000); // Routine: starts more than 48h ahead
-  const end = new Date(Date.now() + 73 * 3600 * 1000);
+  // Routine: 72-96h ahead, at 00:00 UTC (10-11am Sydney) so the 1h shift never crosses a Sydney
+  // midnight. A clock-relative start failed the same-day proposed-hours rule when CI ran late evening Sydney time.
+  const now = new Date();
+  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 4));
+  const end = new Date(start.getTime() + 3600 * 1000);
   return {
     title: `[SMOKE] ${title}`, description: "Automated smoke test job — safe to delete.",
     category: "PERSONAL_CARE", urgency: "ROUTINE",
@@ -296,7 +299,7 @@ const sections: Record<string, () => Promise<void>> = {
     const jd = data(r).job ?? data(r);
     report(String(jd.budgetPerHour).startsWith("55.5"), "budget persisted", `budgetPerHour=${jd.budgetPerHour}`);
 
-    r = await req("GET", "/jobs?suburb=Parramatta&limit=50", undefined, w.token);
+    r = await req("GET", "/jobs?suburb=Parramatta&limit=50&sortBy=newest", undefined, w.token);
     const found = (data(r).jobs ?? []).some((x: any) => x.id === jid);
     report(r.status === 200 && found, "job visible on load board", `found=${found}`);
 
@@ -450,9 +453,30 @@ const sections: Record<string, () => Promise<void>> = {
       "unsubscribed worker blocked (SUBSCRIPTION_REQUIRED)", `status=${rr.status} code=${errCode(rr)}`);
   },
 
+  // Booking flow v3 case 12: the RESPONSES_USE_FREE_ACTIONS switch. Run once against a normal server (switch on)
+  // and once against a server started with RESPONSES_USE_FREE_ACTIONS=false, passing SMOKE_FREE_ACTIONS_OFF=1.
+  async freeactions() {
+    const off = process.env.SMOKE_FREE_ACTIONS_OFF === "1";
+    const p = await ensureParticipant();
+    const prov = await makeProvider("free", ["PERSONAL_CARE"]);
+    if (!prov.id) return;
+    // Test setup: use up the 10 introductory actions directly.
+    await prisma.providerProfile.update({ where: { userId: prov.id }, data: { introductoryActionsUsed: 10 } });
+    const jr = await req("POST", "/jobs", jobBody("Free actions switch"), p.token);
+    const jid = (data(jr).job ?? data(jr)).id as string;
+    const ar = await req("POST", `/jobs/${jid}/apply`, {}, prov.token);
+    const used = (await prisma.providerProfile.findUnique({ where: { userId: prov.id }, select: { introductoryActionsUsed: true } }))?.introductoryActionsUsed;
+    if (off) {
+      report(ar.status === 201, "case 12 switch off: free-tier Provider past the limit can respond", `status=${ar.status} ${JSON.stringify(ar.body).slice(0, 140)}`);
+      report(used === 10, "case 12 switch off: no introductory action deducted", `used=${used}`);
+    } else {
+      report(ar.status === 403 && errCode(ar) === "SUBSCRIPTION_LIMIT", "case 12 switch on: free-tier Provider past the limit is blocked", `status=${ar.status} code=${errCode(ar)}`);
+    }
+  },
+
   // Booking flow v3 cases reachable without a Provider account. Not covered here (need a Provider profile,
   // a timed job or the cron): NDIA rule (3), Provider accept with no worker (6), assign and swap (7),
-  // reminder cron (8), concern (10), the RESPONSES_USE_FREE_ACTIONS flag (12), dual-role path (13).
+  // reminder cron (8), concern (10), dual-role path (13). Case 12 is the freeactions section.
   async booking() {
     const p = await ensureParticipant();
     const w = await ensureWorker();
