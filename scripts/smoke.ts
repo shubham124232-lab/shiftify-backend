@@ -197,8 +197,11 @@ async function makeProvider(tag: string, supports: string[], expiry: string | nu
 }
 
 function jobBody(title: string) {
-  const start = new Date(Date.now() + 72 * 3600 * 1000); // Routine: starts more than 48h ahead
-  const end = new Date(Date.now() + 73 * 3600 * 1000);
+  // Routine: 72-96h ahead, at 00:00 UTC (10-11am Sydney) so the 1h shift never crosses a Sydney
+  // midnight. A clock-relative start failed the same-day proposed-hours rule when CI ran late evening Sydney time.
+  const now = new Date();
+  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 4));
+  const end = new Date(start.getTime() + 3600 * 1000);
   return {
     title: `[SMOKE] ${title}`, description: "Automated smoke test job — safe to delete.",
     category: "PERSONAL_CARE", urgency: "ROUTINE",
@@ -296,7 +299,7 @@ const sections: Record<string, () => Promise<void>> = {
     const jd = data(r).job ?? data(r);
     report(String(jd.budgetPerHour).startsWith("55.5"), "budget persisted", `budgetPerHour=${jd.budgetPerHour}`);
 
-    r = await req("GET", "/jobs?suburb=Parramatta&limit=50", undefined, w.token);
+    r = await req("GET", "/jobs?suburb=Parramatta&limit=50&sortBy=newest", undefined, w.token);
     const found = (data(r).jobs ?? []).some((x: any) => x.id === jid);
     report(r.status === 200 && found, "job visible on load board", `found=${found}`);
 
