@@ -9,6 +9,7 @@ import {
   ConflictError,
 } from "../../lib/errors";
 import { notify } from "../../lib/notify";
+import { ROLE_LABELS } from "../../config/constants";
 import { canAccessMarketplace, missingRequiredDocs } from "../../middleware/marketplace.middleware";
 import { assertEngagementReady, assertWorkerChecksReady } from "../worker-checks/worker-checks.service";
 import { authorityLapsed } from "../../lib/authority";
@@ -2234,10 +2235,13 @@ export async function applyToJob(
     }
   }
 
+  // Name the applicant and their role, like "Bob Worker (Support Worker) applied to ...".
+  const applicant = await prisma.user.findUnique({ where: { id: applicantId }, select: { name: true } });
+  const applicantLabel = `${applicant?.name ?? "A new applicant"} (${ROLE_LABELS[activeRole] ?? activeRole})`;
   void notify.sendPushNotification(
     job!.postedByUserId,
     "New application received",
-    `Someone expressed interest in "${job!.title}"`,
+    `${applicantLabel} applied to "${job!.title}"`,
     { jobId, applicationId: app.id },
     "JOB_APPLICATION_RECEIVED",
   );
@@ -3347,9 +3351,10 @@ export async function confirmAttendance(jobId: string, userId: string) {
     data:  { completionRecord: { ...rec, attendance: { by: userId, at: new Date().toISOString() } } as Prisma.InputJsonValue },
     select: JOB_WRITE_SELECT,
   });
+  const confirmer = await prisma.user.findUnique({ where: { id: userId }, select: { name: true } });
   void notify.sendPushNotification(
     job!.postedByUserId, "Attendance confirmed",
-    `Attendance was confirmed for "${job!.title}"`, { jobId }, "JOB_STARTED",
+    `${confirmer?.name ?? "Your selected worker"} confirmed attendance for "${job!.title}"`, { jobId }, "JOB_STARTED",
   );
   return updated;
 }

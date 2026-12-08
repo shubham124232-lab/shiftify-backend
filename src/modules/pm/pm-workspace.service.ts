@@ -447,14 +447,15 @@ export async function professionalHandoff(userId: string, jobId: string, appId: 
   const deadline = handoffRespondBy(h, job.scheduledStartAt);
   if (accept && deadline && deadline <= new Date()) throw new BadRequestError("This handoff offer has expired. Ask the Plan Manager to reissue it.");
   const now = new Date().toISOString();
+  const pro = (await prisma.user.findUnique({ where: { id: userId }, select: { name: true } }))?.name ?? "The professional";
   if (!accept) {
     const updated = await saveHandoff(appId, app, { ...h, stage: "PROFESSIONAL_DECLINED", professionalDecisionAt: now, reason: reason?.trim() || null });
-    void notify.sendPushNotification(job.postedByUserId, "Professional can't continue", `The professional can't continue with "${job.title}". The service gap stays open.`, { jobId }, "JOB_ASSIGNMENT_DECLINED");
+    void notify.sendPushNotification(job.postedByUserId, "Professional can't continue", `${pro} can't continue with "${job.title}". The service gap stays open.`, { jobId }, "JOB_ASSIGNMENT_DECLINED");
     return updated;
   }
   const updated = await saveHandoff(appId, app, { ...h, stage: "CONNECTED", professionalDecisionAt: now, connectedAt: now, reason: null }, "SELECTED");
   await afterConnected(job, app);
-  void notify.sendPushNotification(job.postedByUserId, "Professional accepted — connected", `The professional accepted "${job.title}" and is now connected. Complete the post-connection checklist when you can.`, { jobId }, "JOB_ASSIGNMENT_CONFIRMED");
+  void notify.sendPushNotification(job.postedByUserId, "Professional accepted — connected", `${pro} accepted "${job.title}" and is now connected. Complete the post-connection checklist when you can.`, { jobId }, "JOB_ASSIGNMENT_CONFIRMED");
   return updated;
 }
 
