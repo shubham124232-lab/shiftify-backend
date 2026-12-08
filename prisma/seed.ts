@@ -287,6 +287,9 @@ async function main() {
           workforceSize: "10-50",
           billingMethod: "Via Plan Manager",
           businessDescription: "Registered NDIS provider serving inner-west Melbourne.",
+          businessAddress: "100 Collins Street, Melbourne VIC 3000",
+          serviceAreas: ["Melbourne", "Footscray", "Richmond"],
+          fundingAccepted: ["Plan-managed", "NDIA-managed"],
         },
       },
       addresses: {
