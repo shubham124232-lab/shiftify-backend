@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { auStateSchema, optionalAuStateSchema } from "../lib/au-states";
 import { phoneOptional } from "./shared";
 import { paginationSchema } from "./pagination.schema";
 
@@ -61,7 +62,7 @@ export const createJobSchema = z.object({
 
   // ── Step 3: Location ────────────────────────────────────────────────────
   suburb:                 z.string().min(2).max(100),
-  state:                  z.string().min(2).max(50),
+  state:                  auStateSchema,
   postcode:               z.string().max(10).optional(),
   addressLine:            z.string().max(200).optional(),  // shown only after booking
   // AT_HOME | COMMUNITY | PROVIDER | MULTIPLE | ONLINE | COMBINATION
@@ -254,6 +255,8 @@ export const cancelJobSchema = z.object({
   notifyReplacements: z.boolean().optional(),
 }).strict();
 
+export const counterDecisionSchema = z.object({ decision: z.enum(["ACCEPT", "DECLINE"]) }).strict();
+
 // ─── Manual "Find Replacement" for a cancelled job (SC-04-05) ─────────────────
 
 export const createReplacementSchema = z.object({
@@ -285,7 +288,7 @@ export const updateDraftJobSchema = z.object({
   description:         z.string().max(5000).optional(),
   totalHours:          z.number().min(0).max(999).optional(),
   suburb:              z.string().min(1).max(100).optional(),
-  state:               z.string().min(2).max(3).optional(),
+  state:               optionalAuStateSchema,
   postcode:            z.string().max(10).optional(),
   addressLine:         z.string().max(300).optional(),
   locationNotes:       z.string().max(1000).optional(),

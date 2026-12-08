@@ -457,6 +457,7 @@ export async function updateProfile(userId: string, input: UpdateProfileInput) {
   if (scalar.defaultSuburb !== undefined) scalarData.defaultSuburb = scalar.defaultSuburb;
   if (scalar.defaultState  !== undefined) scalarData.defaultState  = scalar.defaultState;
   if (scalar.defaultPostcode !== undefined) scalarData.defaultPostcode = scalar.defaultPostcode;
+  if (scalar.hideProfileFromPosters !== undefined) scalarData.hideProfileFromPosters = scalar.hideProfileFromPosters;
 
   // A new phone number or email address is not verified just because the old one was.
   if (scalar.phone !== undefined || scalar.email !== undefined) {

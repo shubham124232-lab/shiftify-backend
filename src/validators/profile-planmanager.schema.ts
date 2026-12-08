@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { optionalAuStateSchema } from "../lib/au-states";
 import { phoneOptional, emailOptional } from "./shared";
 
 const planManagerProfileBaseSchema = z.object({
@@ -16,7 +17,7 @@ const planManagerProfileBaseSchema = z.object({
   directorPosition:                      z.string().max(80).optional(),
   businessAddress:                       z.string().max(200).optional(),
   businessSuburb:                        z.string().max(100).optional(),
-  businessState:                         z.string().max(10).optional(),
+  businessState:                         optionalAuStateSchema,
   businessPostcode:                      z.string().max(10).optional(),
   businessPhone:                         phoneOptional,
   businessEmail:                         emailOptional,

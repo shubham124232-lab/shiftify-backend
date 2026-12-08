@@ -189,6 +189,7 @@ export async function createParticipant(input: {
   ageGroup: string;
   suburb: string;
   postcode: string;
+  state?: string;
   contactEmail?: string;
   contactPhone?: string;
   participantType: string;
@@ -211,6 +212,11 @@ export async function createParticipant(input: {
     name: input.name,
     role: "PARTICIPANT",
   });
+  // The participant's own location, so requests posted for them use it.
+  await prisma.user.update({
+    where: { id: result.id },
+    data: { defaultSuburb: input.suburb, defaultPostcode: input.postcode, defaultState: input.state ?? null },
+  });
   await prisma.participantProfile.create({
     data: {
       userId: result.id,
@@ -218,6 +224,7 @@ export async function createParticipant(input: {
       ageGroup: input.ageGroup,
       suburb: input.suburb,
       postcode: input.postcode,
+      state: input.state,
       contactEmail: input.contactEmail,
       contactPhone: input.contactPhone,
       participantType: input.participantType,
@@ -529,7 +536,7 @@ export async function listParticipants(parentUserId: string): Promise<ManagedAcc
       accountType: "MANAGED",
       roles: { some: { role: "PARTICIPANT" } },
     },
-    include: { roles: { select: { role: true } } },
+    include: { roles: { select: { role: true } }, participantProfile: { select: { suburb: true, state: true } } },
     orderBy: { createdAt: "asc" },
   });
 
@@ -541,7 +548,7 @@ export async function listParticipants(parentUserId: string): Promise<ManagedAcc
     status: u.status,
     roles: u.roles.map((r) => r.role),
     parentUserId: u.parentUserId!,
-    suburb: u.defaultSuburb,
-    state: u.defaultState,
+    suburb: u.defaultSuburb ?? u.participantProfile?.suburb ?? null,
+    state: u.defaultState ?? u.participantProfile?.state ?? null,
   }));
 }

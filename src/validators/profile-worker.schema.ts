@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { optionalAuStateSchema } from "../lib/au-states";
 import { phoneOptional, emailOptional } from "./shared";
 
 export const availabilitySlotSchema = z.object({
@@ -84,7 +85,7 @@ const workerProfileBaseSchema = z.object({
   gender:                    z.string().max(40).nullable().optional(),
   suburb:                    z.string().max(100).optional(),
   postcode:                  z.string().max(10).optional(),
-  state:                     z.string().max(10).optional(),
+  state:                     optionalAuStateSchema,
   // Work rights
   rightToWork:               z.enum(["CITIZEN", "PR", "VISA_HOLDER"]).optional(),
   visaType:                  z.string().max(60).optional(),

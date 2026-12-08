@@ -11,7 +11,7 @@ export async function getPublicProfile(viewerUserId: string, subjectUserId: stri
   const user = await prisma.user.findUnique({
     where: { id: subjectUserId },
     select: {
-      id: true, name: true, avatarUrl: true, phoneVerified: true, status: true,
+      id: true, name: true, avatarUrl: true, phoneVerified: true, status: true, hideProfileFromPosters: true,
       blocksMade: { where: { blockedUserId: viewerUserId, hideProfile: true }, select: { id: true } },
       workerProfile: {
         select: {
@@ -62,7 +62,26 @@ export async function getPublicProfile(viewerUserId: string, subjectUserId: stri
   const hasJobRelation = isSelf || publiclyListed ? true : await hasRelation();
   if (!hasJobRelation) throw new NotFoundError("This profile isn't available");
 
-  const { blocksMade: _b, status: _s, workerProfile, providerProfile, ...base } = user;
+  const { blocksMade: _b, status: _s, hideProfileFromPosters, workerProfile, providerProfile, ...base } = user;
+
+  // The person chose to share only basic details: first name and initial (or business name),
+  // role, suburb and rating. No photo, description, services or listings.
+  if (hideProfileFromPosters && !isSelf) {
+    if (providerProfile) {
+      return {
+        kind: "PROVIDER" as const, limited: true,
+        user: { id: base.id, name: toFirstNameInitial(base.name), avatarUrl: null, phoneVerified: base.phoneVerified },
+        profile: { businessName: providerProfile.businessName, averageRating: providerProfile.averageRating, totalRatings: providerProfile.totalRatings },
+        listings: [],
+      };
+    }
+    return {
+      kind: "SUPPORT_WORKER" as const, limited: true,
+      user: { id: base.id, name: toFirstNameInitial(base.name), avatarUrl: null, phoneVerified: base.phoneVerified },
+      profile: { suburb: workerProfile?.suburb ?? null, rating: workerProfile?.rating ?? null, totalReviews: workerProfile?.totalReviews ?? 0 },
+      listings: [],
+    };
+  }
   if (providerProfile) {
     return {
       kind: "PROVIDER" as const,

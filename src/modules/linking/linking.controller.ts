@@ -144,6 +144,7 @@ export async function createParticipant(req: Request, res: Response): Promise<vo
     ageGroup: body.ageGroup,
     suburb: body.suburb,
     postcode: body.postcode,
+    state: body.state,
     contactEmail: body.contactEmail,
     contactPhone: body.contactPhone,
     participantType: body.participantType,

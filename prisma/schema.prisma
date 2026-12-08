@@ -303,6 +303,10 @@ model User {
   defaultState    String?
   defaultPostcode String?
 
+  // Privacy: when true, people viewing this user's profile from a request see only
+  // basic details (first name and initial, role, suburb, rating).
+  hideProfileFromPosters Boolean @default(false)
+
   // MANAGED accounts (provider→worker, coordinator→participant) point at their creator.
   parentUserId String?
   parent       User?   @relation("ChildToParent", fields: [parentUserId], references: [id])

@@ -42,6 +42,7 @@ router.patch ("/:id/assign-worker",                   providerGate({ responder: 
 router.post  ("/:id/direct-offer",                    providerGate({ poster: ["OF"] }), asyncHandler(ctrl.sendDirectOffer));
 router.patch ("/:id/decline-offer",                   blockManagedSelfService, providerGate({ responder: ["BR"] }), asyncHandler(ctrl.declineOffer));
 router.patch ("/:id/undo-offer",                      providerGate({ poster: ["OF"] }), asyncHandler(ctrl.undoOffer));
+router.patch ("/:id/release-reopen",                  providerGate({ poster: ["RM", "IA"] }), asyncHandler(ctrl.releaseAndReopen));
 router.patch ("/:id/withdraw-offer",                  providerGate({ poster: ["OF"] }), asyncHandler(ctrl.withdrawOffer));
 router.patch ("/:id/undo-accept",                     blockManagedSelfService, providerGate({ responder: ["BR"] }), asyncHandler(ctrl.undoAcceptance));
 router.get   ("/:id/rosterable-workers",              providerGate({ responder: ["WA"] }), asyncHandler(ctrl.listRosterableWorkers));
@@ -71,6 +72,8 @@ router.patch ("/:id/applications/:appId/unshortlist", providerGate({ poster: ["A
 router.patch ("/:id/applications/:appId/confirm",     providerGate({ poster: ["OF"] }), asyncHandler(ctrl.confirmProviderOffer));
 router.patch ("/:id/applications/:appId/decline",     providerGate({ poster: ["AJ"] }), asyncHandler(ctrl.declineApplicant));
 router.patch ("/:id/applications/:appId/note",        providerGate({ poster: ["AN"] }), asyncHandler(ctrl.setApplicationNote));
+router.patch ("/:id/applications/:appId/counter",     providerGate({ poster: ["AJ"] }), asyncHandler(ctrl.respondToCounter));
+router.patch ("/:id/applications/:appId/accept-posted-rate", providerGate({ responder: ["BR"] }), asyncHandler(ctrl.acceptPostedRate));
 router.patch ("/:id/applications/:appId/withdraw",    providerGate({ responder: ["BR"] }), asyncHandler(ctrl.withdrawApplication));
 router.patch ("/:id/decline-assignment",              providerGate({ responder: ["BR"] }), asyncHandler(ctrl.declineAssignment));
 router.patch ("/:id/pause",                           providerGate({ poster: ["RM", "IA"] }), asyncHandler(ctrl.pauseJob));

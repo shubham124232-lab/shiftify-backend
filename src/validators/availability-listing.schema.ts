@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { optionalAuStateSchema } from "../lib/au-states";
 import { JobCategoryEnum } from "./job.schema";
 
 export const AvailabilityListingTypeEnum = z.enum([
@@ -14,7 +15,7 @@ export const createAvailabilityListingSchema = z.object({
   endDate:        z.coerce.date().optional(),
   services:       z.array(JobCategoryEnum).min(1),
   suburb:         z.string().max(120).optional(),
-  state:          z.string().max(10).optional(),
+  state:          optionalAuStateSchema,
   travelRadiusKm: z.number().int().min(0).max(200).optional(),
   rate:           z.number().min(0).max(1000).optional(),
   visibility:     AvailabilityListingVisibilityEnum.optional(),

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { optionalAuStateSchema } from "../lib/au-states";
 import { phoneOptional } from "./shared";
 
 const participantProfileBaseSchema = z.object({
@@ -11,7 +12,7 @@ const participantProfileBaseSchema = z.object({
   participantType:              z.enum(["SELF", "PARENT", "GUARDIAN", "CARER", "NOMINEE", "AUTHORISED_REPRESENTATIVE"]).optional(),
   suburb:                       z.string().max(100).optional(),
   postcode:                     z.string().max(10).optional(),
-  state:                        z.string().max(10).optional(),
+  state:                        optionalAuStateSchema,
   fullAddress:                  z.string().max(300).optional(),
   // NDIS
   ndisNumber:                   z.string().max(20).optional(),

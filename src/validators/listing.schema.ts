@@ -1,5 +1,6 @@
 // Provider listing validation — mirrors the Web post-service and sil-vacancy forms.
 import { z } from "zod";
+import { optionalAuStateSchema } from "../lib/au-states";
 
 export const LISTING_CATEGORIES = ["SERVICE", "HOUSING"] as const;
 
@@ -38,7 +39,7 @@ export const createListingSchema = z
     title:       z.string().min(5).max(200),
     description: z.string().min(10).max(5000),
     suburb:      z.string().min(2).max(120),
-    state:       z.string().max(10).optional(),
+    state:       optionalAuStateSchema,
     postcode:    z.string().max(10).optional(),
 
     // SERVICE listings (post-service form)
@@ -120,7 +121,7 @@ export const updateListingSchema = z.object({
   title:           z.string().min(5).max(200).optional(),
   description:     z.string().min(10).max(5000).optional(),
   suburb:          z.string().min(2).max(120).optional(),
-  state:           z.string().max(10).optional(),
+  state:           optionalAuStateSchema,
   postcode:        z.string().max(10).optional(),
   listingType: z
     .enum([

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { auStateSchema } from "../lib/au-states";
 
 // Shared shape for both /linking/workers and /linking/participants.
 // MANAGED accounts have username + password only — no email, no phone.
@@ -43,6 +44,8 @@ export const createParticipantSchema = managedAccountSchema
     ageGroup: z.enum(["CHILD", "TEENAGER", "ADULT", "OLDER_ADULT"]),
     suburb: z.string().min(1),
     postcode: z.string().min(1),
+    // Optional so older callers keep working; the Web form always sends it.
+    state: auStateSchema.optional(),
     contactEmail: z.string().email().optional(),
     contactPhone: z.string().min(1).optional(),
     // SC-N02

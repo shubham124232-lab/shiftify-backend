@@ -1009,6 +1009,9 @@ export async function listLiveDashboardJobs(
   }
   // Participant/Coordinator/Plan Manager/Admin viewers: no visibilityTarget
   // filter — that flag was never meant to restrict those roles.
+  // A paused request takes no new responses, so it leaves the shared feed for
+  // everyone except its poster.
+  where.AND = [{ OR: [{ visibilityTarget: null }, { NOT: { visibilityTarget: { startsWith: "PAUSED:" } } }, { postedByUserId: userId }] }];
 
   const orderBy: Record<string, string>[] =
     sortBy === "newest"    ? [{ featuredUntil: "desc" }, { createdAt: "desc" }]
@@ -2403,7 +2406,9 @@ function resolveOfferTerms(
   const endAt   = new Date(input.offerEndAt ?? (typeof ad.proposedEndAt === "string" ? ad.proposedEndAt : job.scheduledEndAt));
   if (Number.isNaN(startAt.getTime()) || Number.isNaN(endAt.getTime())) throw new BadRequestError("The offer times aren't valid.");
   if (endAt.getTime() <= startAt.getTime()) throw new BadRequestError("The offer end time must be after the start time.");
-  const rate = input.offerRate ?? (app.proposedRate != null ? Number(app.proposedRate) : (job.budgetPerHour != null ? Number(job.budgetPerHour) : null));
+  // A counter rate the poster declined no longer applies: the posted rate does.
+  const counterRate = app.proposedRate != null && counterOf(app)?.status !== "DECLINED" ? Number(app.proposedRate) : null;
+  const rate = input.offerRate ?? counterRate ?? (job.budgetPerHour != null ? Number(job.budgetPerHour) : null);
   const hours = Math.round(((endAt.getTime() - startAt.getTime()) / 3600000) * 100) / 100;
   return { rate, startAt: startAt.toISOString(), endAt: endAt.toISOString(), hours };
 }
@@ -2681,6 +2686,64 @@ export async function declineApplicant(jobId: string, appId: string, posterId: s
   return prisma.jobApplication.update({ where: { id: appId }, data: { status: "DECLINED", ...(reason ? { decisionReason: reason } : {}) } });
 }
 
+// ─── Counter offers on the rate ───────────────────────────────────────────────
+// A response can propose its own rate (proposedRate). The poster accepts or declines it;
+// after a decline the responder either takes the posted rate or withdraws.
+// The decision lives in applicationData.counter, so no schema change is needed.
+
+type CounterRecord = { status: "ACCEPTED" | "DECLINED" | "POSTED_RATE_ACCEPTED"; decidedAt: string; rate: number | null };
+export function counterOf(app: { applicationData: unknown }): CounterRecord | null {
+  const c = (app.applicationData as { counter?: CounterRecord } | null | undefined)?.counter;
+  return c && typeof c.status === "string" ? c : null;
+}
+
+export async function respondToCounter(jobId: string, appId: string, posterId: string, decision: "ACCEPT" | "DECLINE") {
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
+  requireJob(job, jobId);
+  if (job!.postedByUserId !== posterId) throw new ForbiddenError("Only the poster can answer a counter offer.");
+  await assertCoordinatorJobPermission(job!, posterId, "canShortlist");
+  if (job!.status !== "OPEN") throw new BadRequestError("Counter offers can only be answered while the request is open.");
+  const app = await prisma.jobApplication.findUnique({ where: { id: appId } });
+  if (!app || app.jobId !== jobId) throw new NotFoundError("Application not found");
+  if (!["INTERESTED", "SHORTLISTED"].includes(app.status)) throw new BadRequestError("This response can't be changed now.");
+  if (app.proposedRate == null) throw new BadRequestError("This response didn't propose its own rate.");
+  if (counterOf(app)) throw new BadRequestError("This counter offer has already been answered.");
+  const rate = Number(app.proposedRate);
+  const counter: CounterRecord = { status: decision === "ACCEPT" ? "ACCEPTED" : "DECLINED", decidedAt: new Date().toISOString(), rate };
+  const updated = await prisma.jobApplication.update({
+    where: { id: appId },
+    data: { applicationData: { ...offerData(app), counter } as Prisma.InputJsonValue },
+  });
+  const posted = job!.budgetPerHour != null ? `$${Number(job!.budgetPerHour).toFixed(2)}/hr` : "the posted rate";
+  void notify.sendPushNotification(
+    app.applicantUserId,
+    decision === "ACCEPT" ? "Counter offer accepted" : "Counter offer declined",
+    decision === "ACCEPT"
+      ? `Your rate of $${rate.toFixed(2)}/hr for "${job!.title}" was accepted. An offer at that rate may follow.`
+      : `Your rate of $${rate.toFixed(2)}/hr for "${job!.title}" was declined. Open the request to accept ${posted} or withdraw.`,
+    { jobId },
+    decision === "ACCEPT" ? "JOB_SHORTLISTED" : "JOB_CHANGE_RESPONDED",
+  );
+  return updated;
+}
+
+/** Responder takes the posted rate after the poster declined their counter. */
+export async function acceptPostedRate(jobId: string, appId: string, userId: string) {
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
+  requireJob(job, jobId);
+  const app = await prisma.jobApplication.findUnique({ where: { id: appId } });
+  if (!app || app.jobId !== jobId || app.applicantUserId !== userId) throw new NotFoundError("Application not found");
+  if (!["INTERESTED", "SHORTLISTED"].includes(app.status) || job!.status !== "OPEN") throw new BadRequestError("This response can't be changed now.");
+  if (counterOf(app)?.status !== "DECLINED") throw new BadRequestError("There is no declined counter offer to answer.");
+  const counter: CounterRecord = { status: "POSTED_RATE_ACCEPTED", decidedAt: new Date().toISOString(), rate: job!.budgetPerHour != null ? Number(job!.budgetPerHour) : null };
+  const updated = await prisma.jobApplication.update({
+    where: { id: appId },
+    data: { rateResponse: "ACCEPT", proposedRate: null, applicationData: { ...offerData(app), counter } as Prisma.InputJsonValue },
+  });
+  void notify.sendPushNotification(job!.postedByUserId, "Posted rate accepted", `A responder to "${job!.title}" accepted your posted rate after you declined their counter offer.`, { jobId }, "JOB_CHANGE_RESPONDED");
+  return updated;
+}
+
 // ─── Poster-private note on a response (Provider doc PR-LV03) ─────────────────
 
 export async function setApplicationNote(jobId: string, appId: string, posterId: string, note: string) {
@@ -2890,6 +2953,43 @@ export async function withdrawOffer(jobId: string, posterId: string) {
     prisma.jobApplication.updateMany({ where: { jobId, applicantUserId: offeredTo ?? "", status: "SELECTED" }, data: { status: "SHORTLISTED" } }),
   ]);
   if (offeredTo) void notify.sendPushNotification(offeredTo, "Offer withdrawn", `The offer for "${job!.title}" was withdrawn by the sender.`, { jobId }, "JOB_ASSIGNMENT_DECLINED");
+  return prisma.supportRequest.findUnique({ where: { id: jobId }, select: JOB_WRITE_SELECT });
+}
+
+/**
+ * Poster cancels the chosen person but keeps the request: it goes back to OPEN so the
+ * poster can offer it to someone else from the responses. The released person's response
+ * is declined; responses closed as "request filled" become live again.
+ */
+export async function releaseAndReopen(jobId: string, posterId: string, activeRole: UserRole, input: CancelJobInput) {
+  const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
+  requireJob(job, jobId);
+  if (job!.postedByUserId !== posterId) throw new ForbiddenError("Only the poster can do this.");
+  if (isProviderStaffing(job!)) throw new BadRequestError("Provider staffing requests use the staffing screen for this.");
+  if (!["OFFERED", "ASSIGNED"].includes(job!.status)) throw new BadRequestError("Only an offered or booked request can be reopened for someone else.");
+  if (new Date(job!.scheduledStartAt).getTime() <= Date.now()) throw new BadRequestError("This request has already started, so it can't be reopened.");
+  const released = job!.assignedWorkerUserId ?? job!.selectedApplicantUserId;
+
+  await attributeCancellation(job!, posterId, activeRole);
+
+  const reopened = await prisma.jobApplication.findMany({ where: { jobId, status: "REQUEST_FILLED" }, select: { applicantUserId: true } });
+  await prisma.$transaction([
+    prisma.supportRequest.update({
+      where: { id: jobId },
+      data: { status: "OPEN", selectedApplicantUserId: null, selectedAt: null, assignedWorkerUserId: null, workerConfirmedAt: null },
+    }),
+    prisma.jobApplication.updateMany({ where: { jobId, applicantUserId: released ?? "", status: { in: ["SELECTED", "SHORTLISTED", "INTERESTED"] } }, data: { status: "DECLINED" } }),
+    prisma.jobApplication.updateMany({ where: { jobId, status: "REQUEST_FILLED" }, data: { status: "INTERESTED" } }),
+  ]);
+
+  if (released) {
+    const why = input.reason?.trim() ? ` Reason: ${input.reason.trim()}` : "";
+    void notify.sendPushNotification(released, "Booking cancelled", `The person who posted "${job!.title}" cancelled your booking and will choose someone else.${why}`, { jobId }, "JOB_CANCELLED");
+  }
+  for (const r of reopened) {
+    if (r.applicantUserId === released) continue;
+    void notify.sendPushNotification(r.applicantUserId, "Request open again", `"${job!.title}" is open again. Your response is back with the poster.`, { jobId }, "JOB_SHORTLISTED");
+  }
   return prisma.supportRequest.findUnique({ where: { id: jobId }, select: JOB_WRITE_SELECT });
 }
 

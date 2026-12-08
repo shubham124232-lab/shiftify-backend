@@ -26,6 +26,7 @@ import {
   offerTermsSchema,
   raiseConcernSchema,
   cancelJobSchema,
+  counterDecisionSchema,
   createReplacementSchema,
   assignWorkerSchema,
   sendMessageSchema,
@@ -561,6 +562,26 @@ export async function undoOffer(req: Request, res: Response): Promise<void> {
 export async function withdrawOffer(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   success(res, { job: await svc.withdrawOffer(req.params.id, req.user.id) });
+}
+
+// PATCH /jobs/:id/release-reopen — poster cancels the chosen person and reopens the request for someone else.
+export async function releaseAndReopen(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const data = parse(cancelJobSchema, req.body);
+  success(res, { job: await svc.releaseAndReopen(req.params.id, req.user.id, role(req), data) });
+}
+
+// PATCH /jobs/:id/applications/:appId/counter — poster accepts or declines a counter rate.
+export async function respondToCounter(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const { decision } = parse(counterDecisionSchema, req.body);
+  success(res, { application: await svc.respondToCounter(req.params.id, req.params.appId, req.user.id, decision) });
+}
+
+// PATCH /jobs/:id/applications/:appId/accept-posted-rate — responder takes the posted rate after a declined counter.
+export async function acceptPostedRate(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, { application: await svc.acceptPostedRate(req.params.id, req.params.appId, req.user.id) });
 }
 
 // PATCH /jobs/:id/undo-accept — 10-second guarded Undo for the person who accepted.
