@@ -770,6 +770,12 @@ export async function listJobs(
   }
 
   // ── Role-based scoping ───────────────────────────────────────────────────
+  // Worker shiftboard: only shifts in the worker's service areas (same rule as the external offer gate).
+  // A worker with no service areas set sees all shifts.
+  if (activeRole === "SUPPORT_WORKER") {
+    const areas = await workerServiceAreas(userId);
+    if (areas.length > 0) andClauses.push({ OR: areas.map((a) => ({ suburb: { equals: a, mode: "insensitive" } })) });
+  }
   switch (activeRole) {
     case "PARTICIPANT":
       where.OR = [{ forParticipantUserId: userId }, { postedByUserId: userId }];
