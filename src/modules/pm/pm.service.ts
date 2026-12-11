@@ -168,7 +168,7 @@ export interface PostReferralInput {
 // Scheduled urgency bands from the start time (never changed by any paid feature).
 function bandFor(start: Date): JobUrgency {
   const h = (start.getTime() - Date.now()) / 3600000;
-  return (h <= 2 ? "RAPID" : h <= 6 ? "URGENT" : h <= 48 ? "LAST_MINUTE" : "ROUTINE") as JobUrgency;
+  return (h <= 2 ? "LAST_MINUTE" : h <= 6 ? "URGENT" : h <= 48 ? "SHORT_NOTICE" : "ROUTINE") as JobUrgency;
 }
 
 export async function postReferral(

@@ -297,6 +297,20 @@ export async function viewApplicantDocument(req: Request, res: Response): Promis
   success(res, await applicantDocs.getApplicantDocumentViewUrl(req.params.id, req.params.appId, req.params.documentId, req.user.id));
 }
 
+// GET /jobs/:id/rebook-candidates — passed-over applicants who are still free (poster only, cancelled jobs)
+export async function listRebookCandidates(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const candidates = await svc.listRebookCandidates(req.params.id, req.user.id);
+  success(res, { candidates });
+}
+
+// PATCH /jobs/:id/applications/:appId/rebook — book a passed-over applicant at once (poster only)
+export async function rebookApplicant(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const job = await svc.rebookPassedOverApplicant(req.params.id, req.params.appId, req.user.id);
+  success(res, { job });
+}
+
 // PATCH /jobs/:id/applications/:appId/select
 export async function selectApplicant(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();

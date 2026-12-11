@@ -2,6 +2,7 @@ import type { Request, Response } from "express";
 import { BadRequestError, UnauthorizedError } from "../../lib/errors";
 import { success } from "../../utils/response";
 import { parse } from "../../utils/validate";
+import { setBranchHoursSchema, addBranchUnavailabilitySchema } from "../../validators/branch-hours.schema";
 import { prisma } from "../../lib/prisma";
 import * as svc from "./provider-org.service";
 import { providerActor, sessionCapabilities } from "../jobs/provider-permissions";
@@ -196,4 +197,30 @@ export async function saveServiceLine(req: Request, res: Response): Promise<void
   if (!req.user) throw new UnauthorizedError();
   const data = parse(saveServiceLineSchema, req.body);
   success(res, { serviceLine: await svc.saveServiceLine(req.user.id, req.params.category, data, branchScope(req)) });
+}
+
+// ── Branch hours (booking flow spec) ──
+
+export async function getBranchHours(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  success(res, await svc.getBranchHours(req.user.id, req.params.id, branchScope(req)));
+}
+
+export async function setBranchHours(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const data = parse(setBranchHoursSchema, req.body);
+  success(res, await svc.setBranchHours(req.user.id, req.params.id, data.slots, branchScope(req)));
+}
+
+export async function addBranchUnavailability(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  const data = parse(addBranchUnavailabilitySchema, req.body);
+  const row = await svc.addBranchUnavailability(req.user.id, req.params.id, data, branchScope(req));
+  success(res, { unavailable: row }, 201);
+}
+
+export async function removeBranchUnavailability(req: Request, res: Response): Promise<void> {
+  if (!req.user) throw new UnauthorizedError();
+  await svc.removeBranchUnavailability(req.user.id, req.params.id, req.params.unavailableId, branchScope(req));
+  success(res, { message: "Unavailability removed" });
 }

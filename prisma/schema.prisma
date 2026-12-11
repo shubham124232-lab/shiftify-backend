@@ -114,17 +114,17 @@ enum JobCategory {
   OTHER
 }
 
-// SW/SC journey spec — exactly 4 speed tiers, no more: Rapid (0-60min),
-// Urgent (60min-4hr), Last-Minute (4-48hr), Routine (48hr+, one-time or
+// SW/SC journey spec — exactly 4 speed tiers, no more: Last Minute (0-2hr),
+// Urgent (2-6hr), Short Notice (6-48hr), Routine (48hr+, one-time or
 // recurring). EMERGENCY/SAME_DAY/SCHEDULED/REPLACEMENT retired 2026-08-31 —
 // none had doc grounding as a 5th/6th tier. "Replacement" (a cancelled job
 // needing a new post) is not its own tier: the replacement post keeps
 // whichever of the 4 tiers matches its actual time-to-start, flagged via
 // promotedFromCancellation instead.
 enum JobUrgency {
-  RAPID
-  URGENT
   LAST_MINUTE
+  URGENT
+  SHORT_NOTICE
   ROUTINE
 }
 
@@ -1188,6 +1188,9 @@ model WorkerUnavailability {
   workerProfileId String
   workerProfile   WorkerProfile @relation(fields: [workerProfileId], references: [id], onDelete: Cascade)
   date            DateTime // a specific blocked date
+  // Optional part-day block, Sydney local "HH:MM". Both null = the whole day is blocked.
+  startTime       String?
+  endTime         String?
   reason          String?
   createdAt       DateTime      @default(now())
 
@@ -1208,7 +1211,7 @@ model NotificationPreference {
   messages              Boolean  @default(true)
   connectionsAndInvites Boolean  @default(true)
   marketingTips         Boolean  @default(true)
-  // Provider doc PR-N02 (additive): quiet hours, Rapid/Urgent exception, location/service filters, escalation.
+  // Provider doc PR-N02 (additive): quiet hours, Last Minute/Urgent exception, location/service filters, escalation.
   providerPrefs         Json?
   createdAt             DateTime @default(now())
   updatedAt             DateTime @updatedAt
@@ -1410,7 +1413,7 @@ model SupportRequest {
   travelReimbursement String? // INCLUDED | ADDITIONAL | DISCUSS | NOT_REQUIRED
   // Optional Plan Manager name, asked at the funding step (participant posting spec).
   planManagerName     String?
-  // Last-Minute/Routine "how would you like updates" + Routine "how should
+  // Short Notice/Routine "how would you like updates" + Routine "how should
   // professionals respond" (participant posting spec) — e.g.
   // { updateMethods: ["SMS","APP"], contactRepName, contactRepPhone } and
   // { responseMethods: ["MESSAGE","SCREENING"], screeningQuestions: [...] }.
@@ -1619,7 +1622,7 @@ enum MeetAndGreetStatus {
   DECLINED
 }
 
-// SW doc Window 29 — optional introduction for Last-Minute/Routine arrangements.
+// SW doc Window 29 — optional introduction for Short Notice/Routine arrangements.
 model MeetAndGreet {
   id               String             @id @default(uuid())
   jobId            String
@@ -2317,8 +2320,38 @@ model ProviderBranch {
   administrators ProviderAdministrator[]
   teamMembers    ProviderTeamMember[]
   workerLinks    ProviderWorkerLink[]
+  // Booking flow spec: the Provider sets hours per branch (not per worker). Empty = no hours restriction.
+  hours          BranchAvailability[]
+  unavailable    BranchUnavailability[]
 
   @@index([providerUserId])
+}
+
+// Branch weekly hours (Sydney local "HH:MM"), the branch's own opening pattern.
+model BranchAvailability {
+  id        String         @id @default(uuid())
+  branchId  String
+  branch    ProviderBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  dayOfWeek WeekDay
+  startTime String
+  endTime   String
+  createdAt DateTime       @default(now())
+
+  @@index([branchId, dayOfWeek])
+}
+
+// A branch's blocked date or part-day period (Sydney local). Null start/end = whole day.
+model BranchUnavailability {
+  id        String         @id @default(uuid())
+  branchId  String
+  branch    ProviderBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  date      DateTime
+  startTime String?
+  endTime   String?
+  reason    String?
+  createdAt DateTime       @default(now())
+
+  @@index([branchId, date])
 }
 
 // One Administrator = one named Provider user with an individual login who may
@@ -2432,7 +2465,7 @@ model ProviderTeamMember {
 // ───────────────────────────────────────────────────────────────────────────
 // Pricing V2 §8 — Featured Shift: a paid pin/label on one job post, tier-priced
 // and tier-duration-capped. Never changes genuine urgency ordering — a paid
-// Routine post must not outrank a free Rapid post.
+// Routine post must not outrank a free Last Minute post.
 // ───────────────────────────────────────────────────────────────────────────
 
 // M2 (approved 2026-12-08): link between a managed Worker account and a branch of its Provider organisation.
@@ -2552,6 +2585,7 @@ model InternalShiftOffer {
   offeredRate    Decimal?       @db.Decimal(8, 2)
   sentAt         DateTime       @default(now())
   respondedAt    DateTime?
+  windowExpiresAt DateTime? // set for the 10-minute worker window opened when the Provider accepts the booking
 
   @@index([providerUserId, status])
   @@index([jobId])

@@ -344,7 +344,7 @@ export async function reports(userId: string, fromIso?: string, toIso?: string) 
     prisma.jobInvite.aggregate({ where: { invitedByUserId: userId, status: "ACCEPTED", amountAud: { not: null }, respondedAt: range }, _sum: { amountAud: true } }),
   ]);
 
-  const lanes: Record<string, number> = { RAPID: 0, URGENT: 0, LAST_MINUTE: 0, ROUTINE: 0 };
+  const lanes: Record<string, number> = { LAST_MINUTE: 0, URGENT: 0, SHORT_NOTICE: 0, ROUTINE: 0 };
   for (const g of byUrgency) lanes[g.urgency] = g._count._all;
   const num = (d: { toString(): string } | null | undefined) => (d ? Number(d.toString()) : 0);
   const spend = { platinumTile: num(platinum._sum.priceAud), featuredShift: num(featured._sum.priceAud), directConnect: num(connect._sum.amountAud) };
@@ -382,7 +382,7 @@ export async function promotions(userId: string) {
       select: { id: true, title: true, featuredQueuePosition: true, featuredSince: true, featuredExpiresAt: true, status: true },
     }),
     prisma.supportRequest.findMany({
-      where: { postedByUserId: userId, status: "OPEN", urgency: { in: ["LAST_MINUTE", "ROUTINE"] }, scheduledStartAt: { gt: new Date() } },
+      where: { postedByUserId: userId, status: "OPEN", urgency: { in: ["SHORT_NOTICE", "ROUTINE"] }, scheduledStartAt: { gt: new Date() } },
       orderBy: { scheduledStartAt: "asc" }, take: 50,
       select: { id: true, title: true, urgency: true, suburb: true, scheduledStartAt: true, featuredUntil: true },
     }),
@@ -578,14 +578,24 @@ export async function recordInternalOfferResponse(providerUserId: string, offerI
 export async function confirmInternalOffer(providerUserId: string, offerId: string) {
   const offer = await prisma.internalShiftOffer.findUnique({
     where: { id: offerId },
-    include: { job: { select: { id: true, title: true, postedByUserId: true, status: true, scheduledStartAt: true, scheduledEndAt: true, workersRequired: true } } },
+    include: { job: { select: { id: true, title: true, postedByUserId: true, status: true, scheduledStartAt: true, scheduledEndAt: true, workersRequired: true, assignedWorkerUserId: true } } },
   });
   if (!offer || offer.providerUserId !== providerUserId) throw new NotFoundError("Offer not found");
   if (offer.status === "CONFIRMED") throw new ConflictError("This offer is already confirmed.");
   if (offer.status !== "ACCEPTED") throw new BadRequestError("Only an accepted offer can be confirmed. The worker has not accepted yet.");
   const job = offer.job;
-  if (job.postedByUserId !== providerUserId) throw new ForbiddenError("This is not your request.");
-  if (job.status !== "OPEN") throw new BadRequestError("This request is no longer open for confirmation.");
+  // A 10-minute worker window (opened when the Provider accepted the booking) fills the Provider's existing booking.
+  const windowed = offer.windowExpiresAt !== null;
+  if (windowed) {
+    if (job.status !== "ASSIGNED" || job.assignedWorkerUserId) throw new ConflictError("Another worker has already accepted this shift.");
+    if (offer.windowExpiresAt! <= new Date()) {
+      await prisma.internalShiftOffer.update({ where: { id: offerId }, data: { status: "EXPIRED" } });
+      throw new BadRequestError("The 10-minute window for this shift has closed.");
+    }
+  } else {
+    if (job.postedByUserId !== providerUserId) throw new ForbiddenError("This is not your request.");
+    if (job.status !== "OPEN") throw new BadRequestError("This request is no longer open for confirmation.");
+  }
   if (job.scheduledStartAt <= new Date()) throw new BadRequestError("This shift has already started.");
 
   // Eligibility is rechecked now, not at the time the offer was sent.
@@ -608,6 +618,24 @@ export async function confirmInternalOffer(providerUserId: string, offerId: stri
       select: { job: { select: { title: true } } },
     });
     if (clash) throw new ConflictError(`${offer.memberName} already has an overlapping assignment ("${clash.job.title}").`);
+  }
+
+  if (windowed && offer.memberUserId) {
+    // First accept wins: claim the booking, close every other open offer for this shift.
+    const others = await prisma.$transaction(async (tx) => {
+      const fresh = await tx.internalShiftOffer.updateMany({ where: { id: offerId, status: "ACCEPTED" }, data: { status: "CONFIRMED", respondedAt: new Date() } });
+      if (fresh.count === 0) throw new ConflictError("This offer was just updated. Refresh and try again.");
+      const claimed = await tx.supportRequest.updateMany({ where: { id: job.id, status: "ASSIGNED", assignedWorkerUserId: null }, data: { assignedWorkerUserId: offer.memberUserId } });
+      if (claimed.count === 0) throw new ConflictError("Another worker has already accepted this shift.");
+      const open = await tx.internalShiftOffer.findMany({ where: { jobId: job.id, status: "PENDING", id: { not: offerId } }, select: { id: true, memberUserId: true } });
+      if (open.length) await tx.internalShiftOffer.updateMany({ where: { id: { in: open.map((o) => o.id) } }, data: { status: "EXPIRED", respondedAt: new Date() } });
+      return open;
+    }, { isolationLevel: "Serializable" });
+    for (const o of others) {
+      if (o.memberUserId) void notify.sendPushNotification(o.memberUserId, "Shift filled", `"${job.title}" has been filled. Thank you for responding.`, { jobId: job.id }, "REQUEST_FILLED").catch(() => undefined);
+    }
+    void notify.sendPushNotification(offer.memberUserId, "Shift confirmed", `Your organisation confirmed you for "${job.title}".`, { jobId: job.id }, "JOB_ASSIGNED").catch(() => undefined);
+    return { filled: 1, required: job.workersRequired, complete: true };
   }
 
   const result = await prisma.$transaction(async (tx) => {
@@ -679,4 +707,96 @@ export async function respondToAvailabilityRequest(workerUserId: string, replyId
     `${who?.name ?? "A team member"} is ${status === "AVAILABLE" ? "available" : status === "CONDITIONS" ? `available with conditions (${conditionsNote ?? ""})` : "unavailable"} for: ${updated.request.title}.`,
     { requestId: reply.requestId, ...(updated.request.jobId ? { jobId: updated.request.jobId } : {}) }, "TEAM_AVAILABILITY_REQUEST").catch(() => undefined);
   return updated;
+}
+
+// ── 10-minute worker window (provider booking) ───────────────────────────────────────────────────────────────
+// Opens when the Provider accepts the booking: every active managed worker gets an offer that lapses in 10 minutes.
+// Roster staff (no login) are not in the window; the Provider assigns them by hand as before.
+export const WORKER_WINDOW_MS = 10 * 60 * 1000;
+// Last Minute has no 10-minute window for the Provider: the team offer lapses in 5 minutes (spec, booking flow).
+export const LAST_MINUTE_WORKER_WINDOW_MS = 5 * 60 * 1000;
+
+export async function openWorkerWindow(jobId: string, excludeUserIds: string[] = []) {
+  const job = await prisma.supportRequest.findUnique({
+    where: { id: jobId },
+    select: { title: true, status: true, urgency: true, scheduledStartAt: true, budgetPerHour: true, selectedApplicantUserId: true, assignedWorkerUserId: true },
+  });
+  if (!job || !job.selectedApplicantUserId || job.assignedWorkerUserId || job.status !== "ASSIGNED") return;
+  if (job.scheduledStartAt <= new Date()) return;
+  const windowMs = job.urgency === "LAST_MINUTE" ? LAST_MINUTE_WORKER_WINDOW_MS : WORKER_WINDOW_MS;
+  const windowMinutes = windowMs / 60000;
+  const providerUserId = job.selectedApplicantUserId;
+  const workers = await prisma.user.findMany({
+    where: { parentUserId: providerUserId, accountType: "MANAGED", status: "ACTIVE", id: { notIn: excludeUserIds } },
+    select: { id: true, name: true },
+  });
+  // Skip anyone who already declined, is confirmed, or cancelled on this shift, or has an open offer.
+  const blocked = await prisma.internalShiftOffer.findMany({
+    where: { jobId, memberUserId: { in: workers.map((w) => w.id) }, status: { in: ["DECLINED", "CONFIRMED", "CANCELLED", "PENDING"] } },
+    select: { memberUserId: true },
+  });
+  const skip = new Set(blocked.map((b) => b.memberUserId));
+  const expiresAt = new Date(Date.now() + windowMs);
+  let sent = 0;
+  for (const w of workers) {
+    if (skip.has(w.id)) continue;
+    const offer = await prisma.internalShiftOffer.create({
+      data: { providerUserId, jobId, memberType: "MANAGED", memberUserId: w.id, memberName: w.name, offeredRate: job.budgetPerHour, windowExpiresAt: expiresAt },
+    });
+    void notify.sendPushNotification(w.id, `Shift available — accept within ${windowMinutes} minutes`,
+      `"${job.title}" is available. The first to accept gets it.`, { offerId: offer.id, jobId }, "TEAM_AVAILABILITY_REQUEST").catch(() => undefined);
+    sent += 1;
+  }
+  if (sent > 0) {
+    void notify.sendPushNotification(providerUserId, "Team notified", `${sent} worker${sent === 1 ? "" : "s"} notified for "${job.title}". Assign by hand if nobody accepts in ${windowMinutes} minutes.`,
+      { jobId }, "TEAM_AVAILABILITY_REQUEST").catch(() => undefined);
+  }
+  return sent;
+}
+
+// Cron (every minute): lapse unanswered window offers. If no worker is left open and the booking is still unfilled,
+// the Provider is told to assign by hand.
+export async function expireWorkerWindows() {
+  const due = await prisma.internalShiftOffer.findMany({
+    where: { status: "PENDING", windowExpiresAt: { lte: new Date() } },
+    select: { id: true, jobId: true },
+  });
+  if (due.length === 0) return;
+  await prisma.internalShiftOffer.updateMany({ where: { id: { in: due.map((d) => d.id) }, status: "PENDING" }, data: { status: "EXPIRED", respondedAt: new Date() } });
+  for (const jobId of [...new Set(due.map((d) => d.jobId))]) {
+    const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { title: true, status: true, urgency: true, assignedWorkerUserId: true, selectedApplicantUserId: true } });
+    if (!job || job.assignedWorkerUserId || job.status !== "ASSIGNED" || !job.selectedApplicantUserId) continue;
+    const stillOpen = await prisma.internalShiftOffer.count({ where: { jobId, status: "PENDING", windowExpiresAt: { not: null } } });
+    if (stillOpen === 0) {
+      const mins = job.urgency === "LAST_MINUTE" ? LAST_MINUTE_WORKER_WINDOW_MS / 60000 : WORKER_WINDOW_MS / 60000;
+      void notify.sendPushNotification(job.selectedApplicantUserId, `No worker accepted in ${mins} minutes`,
+        `Nobody accepted "${job.title}" in time. Assign a worker by hand.`, { jobId }, "TEAM_AVAILABILITY_REQUEST").catch(() => undefined);
+    }
+  }
+}
+
+// A worker who accepted the booking cancels it (before the shift starts). The booking goes back to the Provider and
+// the window reopens for the other managed workers; the cancelling worker is not offered it again.
+export async function cancelMyBooking(workerUserId: string, jobId: string, reason: string) {
+  const job = await prisma.supportRequest.findUnique({
+    where: { id: jobId },
+    select: { title: true, status: true, scheduledStartAt: true, assignedWorkerUserId: true, selectedApplicantUserId: true },
+  });
+  if (!job || job.assignedWorkerUserId !== workerUserId) throw new ForbiddenError("This booking is not assigned to you.");
+  if (job.status !== "ASSIGNED") throw new BadRequestError("This booking can no longer be cancelled.");
+  if (job.scheduledStartAt <= new Date()) throw new BadRequestError("This shift has already started.");
+  const cleanReason = reason.trim();
+
+  await prisma.$transaction(async (tx) => {
+    const cleared = await tx.supportRequest.updateMany({ where: { id: jobId, assignedWorkerUserId: workerUserId }, data: { assignedWorkerUserId: null } });
+    if (cleared.count === 0) throw new ConflictError("This booking was just changed. Refresh and try again.");
+    await tx.internalShiftOffer.updateMany({ where: { jobId, memberUserId: workerUserId, status: "CONFIRMED" }, data: { status: "CANCELLED", respondedAt: new Date() } });
+  }, { isolationLevel: "Serializable" });
+
+  if (job.selectedApplicantUserId) {
+    void notify.sendPushNotification(job.selectedApplicantUserId, "Worker cancelled a booking",
+      `The booking for "${job.title}" was cancelled${cleanReason ? ` (${cleanReason})` : ""}. Other workers are being notified.`, { jobId }, "TEAM_AVAILABILITY_REQUEST").catch(() => undefined);
+  }
+  await openWorkerWindow(jobId, [workerUserId]);
+  return { cancelled: true };
 }

@@ -28,6 +28,7 @@ router.post("/internal-offers/:id/confirm",      requireRole("PROVIDER"), asyncH
 // Managed worker side: shift offers from their organisation
 router.get("/my-internal-offers",                requireRole("SUPPORT_WORKER"), asyncHandler(ctrl.getMyInternalOffers));
 router.post("/my-internal-offers/:id/respond",   requireRole("SUPPORT_WORKER"), asyncHandler(ctrl.respondToInternalOffer));
+router.post("/my-bookings/:jobId/cancel",         requireRole("SUPPORT_WORKER"), asyncHandler(ctrl.cancelMyBooking));
 
 // Managed worker side: replies to availability requests from their organisation
 router.get("/my-availability-requests",              requireRole("SUPPORT_WORKER"), asyncHandler(ctrl.getMyAvailabilityRequests));

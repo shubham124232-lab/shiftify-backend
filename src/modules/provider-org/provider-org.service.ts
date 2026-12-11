@@ -664,3 +664,58 @@ export async function saveServiceLine(providerUserId: string, category: string, 
   await prisma.providerProfile.update({ where: { userId: providerUserId }, data: { serviceLineDetails: all as unknown as Prisma.InputJsonValue } });
   return { category: key, ...all[key] };
 }
+
+// ─── Branch hours (booking flow spec): the Provider sets hours per branch, not per worker ───────────
+// Weekly slots and blocked periods (Sydney local). Used when a shift is taken for this branch.
+
+async function assertOwnBranch(providerUserId: string, branchId: string, scope?: BranchScope) {
+  assertBranchInScope(scope, branchId);
+  const branch = await prisma.providerBranch.findUnique({ where: { id: branchId } });
+  if (!branch || branch.providerUserId !== providerUserId) throw new NotFoundError("Branch not found");
+  return branch;
+}
+
+export async function getBranchHours(providerUserId: string, branchId: string, scope?: BranchScope) {
+  await assertOwnBranch(providerUserId, branchId, scope);
+  const [hours, unavailable] = await Promise.all([
+    prisma.branchAvailability.findMany({ where: { branchId }, orderBy: [{ dayOfWeek: "asc" }, { startTime: "asc" }] }),
+    prisma.branchUnavailability.findMany({ where: { branchId }, orderBy: { date: "asc" } }),
+  ]);
+  return { hours, unavailable };
+}
+
+/** Replaces the branch's weekly hours. An empty list clears them (no hours restriction). */
+export async function setBranchHours(
+  providerUserId: string,
+  branchId: string,
+  slots: { dayOfWeek: string; startTime: string; endTime: string }[],
+  scope?: BranchScope,
+) {
+  await assertOwnBranch(providerUserId, branchId, scope);
+  await prisma.$transaction([
+    prisma.branchAvailability.deleteMany({ where: { branchId } }),
+    prisma.branchAvailability.createMany({
+      data: slots.map((s) => ({ branchId, dayOfWeek: s.dayOfWeek as never, startTime: s.startTime, endTime: s.endTime })),
+    }),
+  ]);
+  return getBranchHours(providerUserId, branchId, scope);
+}
+
+export async function addBranchUnavailability(
+  providerUserId: string,
+  branchId: string,
+  input: { date: string; startTime?: string; endTime?: string; reason?: string },
+  scope?: BranchScope,
+) {
+  await assertOwnBranch(providerUserId, branchId, scope);
+  return prisma.branchUnavailability.create({
+    data: { branchId, date: new Date(input.date), startTime: input.startTime ?? null, endTime: input.endTime ?? null, reason: input.reason ?? null },
+  });
+}
+
+export async function removeBranchUnavailability(providerUserId: string, branchId: string, unavailableId: string, scope?: BranchScope) {
+  await assertOwnBranch(providerUserId, branchId, scope);
+  const row = await prisma.branchUnavailability.findFirst({ where: { id: unavailableId, branchId } });
+  if (!row) throw new NotFoundError("Unavailability record not found.");
+  await prisma.branchUnavailability.delete({ where: { id: unavailableId } });
+}

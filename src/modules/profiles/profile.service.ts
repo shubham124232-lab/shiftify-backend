@@ -359,6 +359,8 @@ export async function addUnavailabilityDate(
   userId: string,
   date: string,
   reason?: string,
+  startTime?: string,
+  endTime?: string,
 ) {
   const profile = await prisma.workerProfile.findUnique({ where: { userId } });
   if (!profile) throw new NotFoundError("Worker profile not found. Submit your profile first.");
@@ -367,6 +369,8 @@ export async function addUnavailabilityDate(
       workerProfileId: profile.id,
       date:   new Date(date),
       reason: reason ?? null,
+      startTime: startTime ?? null,
+      endTime:   endTime ?? null,
     },
   });
 }

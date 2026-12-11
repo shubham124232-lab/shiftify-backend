@@ -161,7 +161,7 @@ const workerProfileBaseSchema = z.object({
   isAvailableNow:            z.boolean().optional(),
   availableNowUntil:         z.string().datetime().optional().nullable(),
   availableNowSettings:      z.object({
-    requestTypes:          z.array(z.enum(["RAPID", "URGENT", "LAST_MINUTE", "REPLACEMENT"])).max(4).optional(),
+    requestTypes:          z.array(z.enum(["LAST_MINUTE", "URGENT", "SHORT_NOTICE", "REPLACEMENT"])).max(4).optional(),
     areaMode:              z.enum(["SAVED", "TODAY"]).optional(),
     suburb:                z.string().max(80).optional(),
     servicesMode:          z.enum(["SAVED", "SELECT"]).optional(),
@@ -222,7 +222,11 @@ export const availabilitySlotsSchema = z.object({
 export const unavailabilitySchema = z.object({
   date:   z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Invalid date"),
   reason: z.string().max(200).optional(),
-});
+  // Optional part-day block (Sydney local). Give both or neither: neither = the whole day.
+  startTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Use HH:MM").optional(),
+  endTime:   z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Use HH:MM").optional(),
+}).refine((v) => (v.startTime === undefined) === (v.endTime === undefined), { message: "Give both a start and an end time, or neither" })
+  .refine((v) => !v.startTime || !v.endTime || v.startTime < v.endTime, { message: "End time must be after the start time" });
 
 export type WorkerProfileInput    = z.infer<typeof workerProfileSchemaWithAvailability>;
 export type AvailabilitySlotInput = z.infer<typeof availabilitySlotSchema>;

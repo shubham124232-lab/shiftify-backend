@@ -129,8 +129,8 @@ export async function replaceAvailability(req: Request, res: Response): Promise<
 // POST /users/me/unavailability
 export async function addUnavailability(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
-  const { date, reason } = parseOrThrow(unavailabilitySchema, req.body);
-  const row = await profileService.addUnavailabilityDate(req.user.id, date, reason);
+  const { date, reason, startTime, endTime } = parseOrThrow(unavailabilitySchema, req.body);
+  const row = await profileService.addUnavailabilityDate(req.user.id, date, reason, startTime, endTime);
   success(res, { unavailability: row }, 201);
 }
 

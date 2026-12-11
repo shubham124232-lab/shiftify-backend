@@ -4,7 +4,8 @@
 import { prisma } from "./prisma";
 import { notify } from "./notify";
 import type { Prisma, UserRole } from "@prisma/client";
-import { publishJob, expireStaleOffers, remindUnassignedProviderBookings } from "../modules/jobs/job.service";
+import { publishJob, expireStaleOffers, remindUnassignedProviderBookings, releaseDueProviderPicks } from "../modules/jobs/job.service";
+import { expireWorkerWindows } from "../modules/provider-workspace/provider-workspace.service";
 import { hasWorkerBasic } from "../modules/subscriptions/subscription.service";
 import { runMockRenewals } from "../modules/subscriptions/billing-offers.service";
 
@@ -246,7 +247,7 @@ async function remindUnconfirmedFastRequests(): Promise<void> {
   try {
     const jobs = await prisma.supportRequest.findMany({
       where: {
-        status: "OPEN", urgency: { in: ["RAPID", "URGENT"] },
+        status: "OPEN", urgency: { in: ["LAST_MINUTE", "URGENT"] },
         scheduledStartAt: { gt: new Date(), lte: new Date(Date.now() + 60 * 60 * 1000) },
       },
       select: { id: true, title: true, postedByUserId: true, urgency: true },
@@ -294,15 +295,15 @@ async function publishScheduledRequests(): Promise<void> {
   }
 }
 
-// ─── Unfilled urgent requests (Provider exceptions: no Rapid match) ─────────────────
-// An OPEN Rapid/Urgent/Last-Minute request whose start passed 30+ minutes ago with nobody selected is closed
+// ─── Unfilled urgent requests (Provider exceptions: no Last Minute match) ─────────────────
+// An OPEN Last Minute/Urgent/Short Notice request whose start passed 30+ minutes ago with nobody selected is closed
 // (no reliability penalty) so it stops showing as live, and the poster is told how to try again.
 
 async function closeUnfilledFastRequests(): Promise<void> {
   try {
     const cutoff = new Date(Date.now() - 30 * 60 * 1000);
     const stale = await prisma.supportRequest.findMany({
-      where: { status: "OPEN", urgency: { in: ["RAPID", "URGENT", "LAST_MINUTE"] }, scheduledStartAt: { lt: cutoff } },
+      where: { status: "OPEN", urgency: { in: ["LAST_MINUTE", "URGENT", "SHORT_NOTICE"] }, scheduledStartAt: { lt: cutoff } },
       select: { id: true, title: true, postedByUserId: true },
       take: 50,
     });
@@ -371,8 +372,12 @@ export function startCronJobs(): void {
   setInterval(() => void closeUnfilledFastRequests(), 10 * 60 * 1000);
   void expireOffers();
   setInterval(() => void expireOffers(), 5 * 60 * 1000);
+  // 10-minute worker window on Provider bookings: lapse unanswered offers, tell the Provider to assign by hand.
+  setInterval(() => void expireWorkerWindows(), 60 * 1000);
+  // Backup for a poster's Provider pick whose release timer was lost (every minute).
+  setInterval(() => void releaseDueProviderPicks().catch((err) => console.error("[cron] pick release failed:", err)), 60 * 1000);
   // Part D: reminders while a confirmed Provider booking has no worker (every 5 minutes).
-  setInterval(() => void remindUnassignedProviderBookings(), 5 * 60 * 1000);
+  setInterval(() => void remindUnassignedProviderBookings(), 60 * 1000);
   void processMockRenewals();
   setInterval(() => void processMockRenewals(), HOUR_MS);
   console.log("[cron] Background jobs started (guest expiry + available-now clear + featured-shift/listing expiry: every 1h)");

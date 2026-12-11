@@ -22,7 +22,7 @@ export const FundingTypeEnum = z.enum([
   "SELF_MANAGED","PLAN_MANAGED","NDIA_MANAGED","PRIVATE","MIXED","DISCUSS",
 ]);
 
-export const UrgencyEnum = z.enum(["RAPID","URGENT","LAST_MINUTE","ROUTINE"]);
+export const UrgencyEnum = z.enum(["LAST_MINUTE","URGENT","SHORT_NOTICE","ROUTINE"]);
 
 // ─── Create / draft ───────────────────────────────────────────────────────────
 
@@ -40,7 +40,7 @@ export const createJobSchema = z.object({
   // SELF | NOMINEE | FAMILY | COORDINATOR | GUARDIAN
   participantPostedAs:    z.string().max(40).optional(),
   // Task checkboxes selected from the master service catalogue (participant posting spec).
-  // Rapid/Urgent/Last-Minute send a flat string array (single category). Routine
+  // Last Minute/Urgent/Short Notice send a flat string array (single category). Routine
   // (O-03/O-04) allows more than one category, so it sends a richer object keyed
   // by category — both shapes land in the same Json? column unchanged.
   selectedTasks:          z.union([
@@ -82,7 +82,7 @@ export const createJobSchema = z.object({
   // INCLUDED | ADDITIONAL | DISCUSS | NOT_REQUIRED
   travelReimbursement:    z.string().max(40).optional(),
   planManagerName:        z.string().max(120).optional(),
-  // Last-Minute "how would you like updates" / Routine "how should professionals respond" (participant posting spec).
+  // Short Notice "how would you like updates" / Routine "how should professionals respond" (participant posting spec).
   contactPreferences:     z.record(z.string(), z.unknown()).optional(),
   responsePreferences:    z.record(z.string(), z.unknown()).optional(),
 
@@ -225,6 +225,8 @@ export const applyJobSchema = z.object({
   // ACCEPT | OFFER_OWN | QUOTE_AFTER | DISCUSS
   rateResponse:       z.string().max(40).optional(),
   proposedRate:       z.number().min(0).max(9999).optional(),
+  // Optional reason for a counter price. Seen only by the applicant and the poster.
+  counterReason:      z.string().trim().max(500).optional(),
 
   // Step 4: Introduction / proposal
   introduction:       z.string().max(3000).optional(),
@@ -260,7 +262,7 @@ export const counterDecisionSchema = z.object({ decision: z.enum(["ACCEPT", "DEC
 // ─── Manual "Find Replacement" for a cancelled job (SC-04-05) ─────────────────
 
 export const createReplacementSchema = z.object({
-  urgency:          z.enum(["RAPID", "URGENT", "LAST_MINUTE", "ROUTINE"]).optional(),
+  urgency:          z.enum(["LAST_MINUTE", "URGENT", "SHORT_NOTICE", "ROUTINE"]).optional(),
   scheduledStartAt: z.string().datetime().optional(),
   scheduledEndAt:   z.string().datetime().optional(),
   totalHours:       z.number().positive().optional(),

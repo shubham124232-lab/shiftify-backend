@@ -306,7 +306,7 @@ const API = [
 
 { name:"Jobs", base:"/jobs", endpoints:[
   {m:"POST",p:"/jobs",a:"auth",d:"Creates a job/support request (8-step form; set asDraft:true to save without publishing).",
-   rq:{title:"3-200 chars",category:"JobCategoryEnum",urgency:"RAPID|URGENT|LAST_MINUTE|ROUTINE, default ROUTINE",scheduledStartAt:"ISO datetime",scheduledEndAt:"ISO datetime",suburb:"required",state:"required",fundingType:"SELF_MANAGED|PLAN_MANAGED|NDIA_MANAGED|PRIVATE|MIXED|DISCUSS optional",budgetPerHour:"number optional",asDraft:"boolean, default false",forParticipantUserId:"optional (coordinator posting for a participant)","...":"~40 fields total across 8 steps — see job.schema.ts createJobSchema"},
+   rq:{title:"3-200 chars",category:"JobCategoryEnum",urgency:"LAST_MINUTE|URGENT|SHORT_NOTICE|ROUTINE, default ROUTINE",scheduledStartAt:"ISO datetime",scheduledEndAt:"ISO datetime",suburb:"required",state:"required",fundingType:"SELF_MANAGED|PLAN_MANAGED|NDIA_MANAGED|PRIVATE|MIXED|DISCUSS optional",budgetPerHour:"number optional",asDraft:"boolean, default false",forParticipantUserId:"optional (coordinator posting for a participant)","...":"~40 fields total across 8 steps — see job.schema.ts createJobSchema"},
    rs:{job:"{...}"}},
   {m:"GET",p:"/jobs",a:"auth",d:"Load board listing with rich filters + pagination.",
    rq:{suburb:"optional",category:"optional",urgency:"optional",status:"DRAFT|OPEN|OFFERED|ASSIGNED|IN_PROGRESS|COMPLETED|CONFIRMED|CANCELLED",shiftType:"optional",savedOnly:"boolean optional",includeHidden:"boolean optional",page:"default 1",limit:"default 20, max 100",sortBy:"newest|urgency|startDate|bestMatch, default urgency"},

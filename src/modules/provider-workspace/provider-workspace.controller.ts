@@ -99,6 +99,12 @@ export async function getMyInternalOffers(req: Request, res: Response): Promise<
   success(res, { offers: await svc.myInternalOffers(uid(req)) });
 }
 
+const cancelBookingSchema = z.object({ reason: z.string().max(500).optional() }).strict();
+export async function cancelMyBooking(req: Request, res: Response): Promise<void> {
+  const { reason } = parse(cancelBookingSchema, req.body);
+  success(res, await svc.cancelMyBooking(uid(req), req.params.jobId, reason ?? ""));
+}
+
 export async function respondToInternalOffer(req: Request, res: Response): Promise<void> {
   const { status } = parse(offerResponseSchema, req.body);
   success(res, { offer: await svc.respondToInternalOffer(uid(req), req.params.id, status) });

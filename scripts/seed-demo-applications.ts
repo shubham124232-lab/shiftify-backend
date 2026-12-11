@@ -89,7 +89,7 @@ async function main() {
     data: {
       postedByUserId: provider.id, forParticipantUserId: provider.id,
       title: TITLE, description: "Personal care cover with manual handling and current First Aid. Essential care instructions are released to the confirmed worker.",
-      category: "PERSONAL_CARE", urgency: "RAPID", status: "OPEN",
+      category: "PERSONAL_CARE", urgency: "LAST_MINUTE", status: "OPEN",
       suburb: "Parramatta", state: "NSW", scheduledStartAt: start, scheduledEndAt: end, totalHours: 4,
       visibilityTarget: "ALL",
     },

@@ -129,7 +129,7 @@ async function sendPushNotification(
       if (!pref.pushEnabled || (category && !pref[category])) {
         return {};
       }
-      // Provider doc PR-N02 — quiet hours (Rapid/Urgent exempt), and location/service filters on job alerts.
+      // Provider doc PR-N02 — quiet hours (Last Minute/Urgent exempt), and location/service filters on job alerts.
       const pp = (pref.providerPrefs ?? null) as {
         quietHoursEnabled?: boolean; quietStart?: string; quietEnd?: string; urgentExceptions?: boolean;
         locationFilter?: string[]; serviceFilter?: string[];
@@ -139,12 +139,12 @@ async function sendPushNotification(
       // SW doc Window 46 — a worker can switch individual alert types off.
       if (pp?.workerAlerts) {
         const urgency = ((data ?? {}) as { urgency?: string }).urgency;
-        const alertKey = WORKER_ALERT_BY_TYPE[type] ?? (urgency && ["RAPID", "URGENT", "LAST_MINUTE", "ROUTINE"].includes(urgency) && (type === "NEW_JOB_NEARBY" || type === "EMERGENCY_NEARBY") ? urgency : undefined);
+        const alertKey = WORKER_ALERT_BY_TYPE[type] ?? (urgency && ["LAST_MINUTE", "URGENT", "SHORT_NOTICE", "ROUTINE"].includes(urgency) && (type === "NEW_JOB_NEARBY" || type === "EMERGENCY_NEARBY") ? urgency : undefined);
         if (alertKey && pp.workerAlerts[alertKey]?.on === false) return {};
       }
       if (pp) {
         const meta = (data ?? {}) as { urgency?: string; suburb?: string; category?: string };
-        const fast = meta.urgency === "RAPID" || meta.urgency === "URGENT";
+        const fast = meta.urgency === "LAST_MINUTE" || meta.urgency === "URGENT";
         if (pp.quietHoursEnabled && pp.quietStart && pp.quietEnd && !(fast && pp.urgentExceptions !== false)) {
           const d = new Date();
           const mins = d.getHours() * 60 + d.getMinutes();

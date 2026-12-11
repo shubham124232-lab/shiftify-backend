@@ -773,7 +773,7 @@ export async function getPlatformReports() {
     prisma.user.count({ where: { createdAt: { gte: thirtyDaysAgo } } }),
     prisma.user.count({ where: { createdAt: { gte: sevenDaysAgo } } }),
     prisma.supportRequest.count({ where: { status: { in: ["OPEN", "OFFERED", "ASSIGNED", "IN_PROGRESS"] } } }),
-    prisma.supportRequest.count({ where: { status: "OPEN", urgency: "RAPID" } }),
+    prisma.supportRequest.count({ where: { status: "OPEN", urgency: "LAST_MINUTE" } }),
     prisma.invoice.count({ where: { sentAt: { gte: thirtyDaysAgo } } }),
     prisma.planManagerConnection.count(),
     prisma.planManagerConnection.count({ where: { status: "ACCEPTED" } }),

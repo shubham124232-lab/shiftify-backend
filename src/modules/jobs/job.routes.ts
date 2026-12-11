@@ -66,6 +66,8 @@ router.post  ("/:id/concerns",                        providerGate({ poster: ["R
 router.get   ("/:id/applications/:appId/documents",   providerGate({ poster: ["DOC"] }), asyncHandler(ctrl.listApplicantDocuments));
 router.get   ("/:id/applications/:appId/documents/:documentId/view", providerGate({ poster: ["DOC"] }), asyncHandler(ctrl.viewApplicantDocument));
 router.patch ("/:id/applications/:appId/select",      providerGate({ poster: ["OF"] }), asyncHandler(ctrl.selectApplicant));
+router.get   ("/:id/rebook-candidates",               providerGate({ poster: ["OF"] }), asyncHandler(ctrl.listRebookCandidates));
+router.patch ("/:id/applications/:appId/rebook",      providerGate({ poster: ["OF"] }), asyncHandler(ctrl.rebookApplicant));
 router.post  ("/:id/featured-shift",                  providerGate({ poster: ["RM"], billing: true }), asyncHandler(ctrl.purchaseFeaturedShift));
 router.patch ("/:id/applications/:appId/shortlist",   providerGate({ poster: ["AS"] }), asyncHandler(ctrl.shortlistApplicant));
 router.patch ("/:id/applications/:appId/unshortlist", providerGate({ poster: ["AS"] }), asyncHandler(ctrl.unshortlistApplicant));

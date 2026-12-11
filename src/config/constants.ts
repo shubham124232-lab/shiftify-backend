@@ -47,7 +47,7 @@ export const JOB_CATEGORIES = [
   "OTHER",
 ] as const;
 
-export const JOB_URGENCY = ["RAPID", "URGENT", "LAST_MINUTE", "ROUTINE"] as const;
+export const JOB_URGENCY = ["LAST_MINUTE", "URGENT", "SHORT_NOTICE", "ROUTINE"] as const;
 
 export const JOB_STATUSES = [
   "DRAFT",

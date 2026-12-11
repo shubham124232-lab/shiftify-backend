@@ -18,7 +18,7 @@ import type { JobUrgency } from "@prisma/client";
 // this (fine for the marketplace's current expected scale).
 const PUBLIC_SHIFTBOARD_CANDIDATE_CAP = 2000;
 
-const URGENCY_ORDER: JobUrgency[] = ["RAPID", "URGENT", "LAST_MINUTE", "ROUTINE"];
+const URGENCY_ORDER: JobUrgency[] = ["LAST_MINUTE", "URGENT", "SHORT_NOTICE", "ROUTINE"];
 
 // Public-safe select: JOB_SUMMARY_SELECT already excludes address/contact
 // fields; add raw lat/lng (blurred before the response leaves this module)
@@ -146,7 +146,7 @@ export async function listPublicShiftboardJobs(
     return true;
   });
 
-  const counts: Record<"ALL" | JobUrgency, number> = { ALL: filtered.length, RAPID: 0, URGENT: 0, LAST_MINUTE: 0, ROUTINE: 0 };
+  const counts: Record<"ALL" | JobUrgency, number> = { ALL: filtered.length, LAST_MINUTE: 0, URGENT: 0, SHORT_NOTICE: 0, ROUTINE: 0 };
   for (const { job } of filtered) counts[job.urgency]++;
 
   const tabFiltered = urgency ? filtered.filter(({ job }) => job.urgency === urgency) : filtered;

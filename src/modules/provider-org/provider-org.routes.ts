@@ -23,6 +23,10 @@ router.get("/branches", asyncHandler(ctrl.listBranches));
 router.get("/branches/:id", asyncHandler(ctrl.getBranch));
 router.patch("/branches/:id", asyncHandler(ctrl.updateBranch));
 router.delete("/branches/:id", asyncHandler(ctrl.deleteBranch));
+router.get("/branches/:id/hours", asyncHandler(ctrl.getBranchHours));
+router.put("/branches/:id/hours", asyncHandler(ctrl.setBranchHours));
+router.post("/branches/:id/unavailability", asyncHandler(ctrl.addBranchUnavailability));
+router.delete("/branches/:id/unavailability/:unavailableId", asyncHandler(ctrl.removeBranchUnavailability));
 
 router.get("/service-lines", asyncHandler(ctrl.listServiceLines));
 router.put("/service-lines/:category", asyncHandler(ctrl.saveServiceLine));

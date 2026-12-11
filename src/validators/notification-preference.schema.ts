@@ -20,13 +20,13 @@ export const updateNotificationPreferenceSchema = z.object({
     backupAdminId:      z.string().uuid().nullable().optional(),
     // SW doc Window 46 — per-alert-type on/off and frequency (stored with the other prefs; delivery wiring is separate).
     workerAlerts:       z.record(
-      z.enum(["RAPID", "URGENT", "LAST_MINUTE", "ROUTINE", "INVITATIONS", "CONNECTIONS", "CONFIRMATIONS"]),
+      z.enum(["LAST_MINUTE", "URGENT", "SHORT_NOTICE", "ROUTINE", "INVITATIONS", "CONNECTIONS", "CONFIRMATIONS"]),
       z.object({ on: z.boolean(), frequency: z.enum(["INSTANT", "DAILY", "WEEKLY"]) }),
     ).optional(),
     channelByUrgency:   z.object({
-      RAPID:       z.array(z.enum(["PUSH", "SMS", "EMAIL"])).optional(),
+      LAST_MINUTE:       z.array(z.enum(["PUSH", "SMS", "EMAIL"])).optional(),
       URGENT:      z.array(z.enum(["PUSH", "SMS", "EMAIL"])).optional(),
-      LAST_MINUTE: z.array(z.enum(["PUSH", "SMS", "EMAIL"])).optional(),
+      SHORT_NOTICE: z.array(z.enum(["PUSH", "SMS", "EMAIL"])).optional(),
       ROUTINE:     z.array(z.enum(["PUSH", "SMS", "EMAIL"])).optional(),
     }).optional(),
   }).strict().optional(),

@@ -2,7 +2,7 @@
 // provider identities or participant details leave this module.
 import { prisma } from "../../lib/prisma";
 
-const LANES = ["RAPID", "URGENT", "LAST_MINUTE", "ROUTINE"] as const;
+const LANES = ["LAST_MINUTE", "URGENT", "SHORT_NOTICE", "ROUTINE"] as const;
 
 export async function getPublicHome() {
   const now = new Date();
@@ -32,7 +32,7 @@ export async function getPublicHome() {
     prisma.platinumTileCampaign.count({ where: { startsAt: { lte: now }, endsAt: { gt: now } } }),
   ]);
 
-  const lanes: Record<string, number> = { RAPID: 0, URGENT: 0, LAST_MINUTE: 0, ROUTINE: 0 };
+  const lanes: Record<string, number> = { LAST_MINUTE: 0, URGENT: 0, SHORT_NOTICE: 0, ROUTINE: 0 };
   for (const r of laneRows) if ((LANES as readonly string[]).includes(r.urgency)) lanes[r.urgency] = r._count._all;
 
   return {
