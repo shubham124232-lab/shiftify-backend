@@ -2543,12 +2543,19 @@ type OfferApp = { id: string; jobId: string; applicantUserId: string; applicantR
  * Booking flow spec (reach before start), text version: an external worker is offered a shift only when the shift's
  * suburb is in their service areas. No distance or lat/lng is used (saved decision, 2026-07-22).
  */
+/** A worker's service-area suburbs (trimmed, non-empty). */
+async function workerServiceAreas(workerUserId: string): Promise<string[]> {
+  const wp = await prisma.workerProfile.findUnique({ where: { userId: workerUserId }, select: { serviceAreas: true } });
+  return Array.isArray(wp?.serviceAreas)
+    ? (wp!.serviceAreas as unknown[]).filter((a): a is string => typeof a === "string" && a.trim() !== "").map((a) => a.trim())
+    : [];
+}
+
 async function assertInWorkerServiceArea(jobId: string, workerUserId: string) {
-  const [job, wp] = await Promise.all([
+  const [job, areas] = await Promise.all([
     prisma.supportRequest.findUnique({ where: { id: jobId }, select: { suburb: true } }),
-    prisma.workerProfile.findUnique({ where: { userId: workerUserId }, select: { serviceAreas: true } }),
+    workerServiceAreas(workerUserId),
   ]);
-  const areas = Array.isArray(wp?.serviceAreas) ? (wp!.serviceAreas as unknown[]).filter((a): a is string => typeof a === "string") : [];
   const shiftSuburb = (job?.suburb ?? "").trim().toLowerCase();
   if (!areas.some((a) => a.trim().toLowerCase() === shiftSuburb)) {
     throw new ConflictError("This shift is outside this worker's service areas, so it can't be offered to them.");
