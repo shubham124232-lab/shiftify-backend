@@ -8,7 +8,7 @@ export async function listWorkerLinks(orgId: string) {
   return prisma.providerWorkerLink.findMany({
     where:   { providerUserId: orgId, removedAt: null },
     select:  {
-      id: true, workerUserId: true, branchId: true, teamMemberId: true, createdAt: true,
+      id: true, workerUserId: true, branchId: true, createdAt: true,
       worker: { select: { id: true, name: true } },
       branch: { select: { id: true, name: true } },
     },
@@ -19,7 +19,7 @@ export async function listWorkerLinks(orgId: string) {
 export async function createWorkerLink(
   orgId: string,
   actorPersonId: string,
-  input: { workerUserId: string; branchId: string; teamMemberId?: string | null },
+  input: { workerUserId: string; branchId: string },
 ) {
   const branch = await prisma.providerBranch.findFirst({
     where:  { id: input.branchId, providerUserId: orgId, isActive: true },
@@ -37,27 +37,19 @@ export async function createWorkerLink(
   if (!worker.roles.some((r) => r.role === "SUPPORT_WORKER")) throw new BadRequestError("That user is not a support worker.");
   if (worker.status !== "ACTIVE") throw new BadRequestError("That worker's setup isn't finished yet.");
 
-  if (input.teamMemberId) {
-    const roster = await prisma.providerTeamMember.findFirst({
-      where:  { id: input.teamMemberId, providerUserId: orgId, removedAt: null },
-      select: { id: true },
-    });
-    if (!roster) throw new NotFoundError("That roster record isn't on your organisation.");
-  }
-
   const key = { providerUserId: orgId, workerUserId: input.workerUserId, branchId: input.branchId };
   const existing = await prisma.providerWorkerLink.findUnique({ where: { providerUserId_workerUserId_branchId: key } });
   if (existing && !existing.removedAt) throw new ConflictError("This worker is already linked to that branch.");
   if (existing) {
     return prisma.providerWorkerLink.update({
       where:  { id: existing.id },
-      data:   { removedAt: null, teamMemberId: input.teamMemberId ?? null, createdByUserId: actorPersonId },
-      select: { id: true, workerUserId: true, branchId: true, teamMemberId: true },
+      data:   { removedAt: null, createdByUserId: actorPersonId },
+      select: { id: true, workerUserId: true, branchId: true },
     });
   }
   return prisma.providerWorkerLink.create({
-    data:   { ...key, teamMemberId: input.teamMemberId ?? null, createdByUserId: actorPersonId },
-    select: { id: true, workerUserId: true, branchId: true, teamMemberId: true },
+    data:   { ...key, createdByUserId: actorPersonId },
+    select: { id: true, workerUserId: true, branchId: true },
   });
 }
 

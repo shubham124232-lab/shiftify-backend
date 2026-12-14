@@ -21,7 +21,7 @@ import {
 import { computeApplicationScore, EXPERIENCE_LEVEL_RANK } from "./job-scoring";
 import {
   INTERNAL_ONLY, INTERNAL_MODES, isProviderStaffing, distributionMode, offerData, offerStage,
-  assertWorkerFreeAndEligible, confirmedSlotCount, staffingSummaries,
+  assertWorkerFreeAndEligible, unavailableReason, confirmedSlotCount, staffingSummaries,
 } from "./provider-staffing";
 import { notifyMatchingSavedSearches } from "../saved-searches/saved-search.service";
 import { assertCoordinatorPermission } from "../coordinator-connections/coordinator-connection.service";
@@ -57,7 +57,7 @@ import type {
 import { Prisma } from "@prisma/client";
 import { assertCanPostFor } from "../provider-cases/provider-case.service";
 import { assertWorkerInAssignScope, type AssignScope } from "./provider-permissions";
-import { openWorkerWindow } from "../provider-workspace/provider-workspace.service";
+import { openWorkerWindow, openVacancyWindow } from "../provider-workspace/provider-workspace.service";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -1510,7 +1510,8 @@ export async function cancelJob(
   // the Provider is told, and it assigns internally or posts externally. The rest of the job is not recreated.
   if (isConfirmedWorker && isProviderStaffing(job!)) {
     await prisma.$transaction([
-      prisma.jobApplication.update({ where: { jobId_applicantUserId: { jobId, applicantUserId: userId } }, data: { status: "WITHDRAWN" } }),
+      // updateMany: a Provider's own worker accepted an internal offer and has no application row.
+      prisma.jobApplication.updateMany({ where: { jobId, applicantUserId: userId }, data: { status: "WITHDRAWN" } }),
       prisma.internalShiftOffer.updateMany({ where: { jobId, memberUserId: userId, status: "CONFIRMED" }, data: { status: "CANCELLED", respondedAt: new Date() } }),
       prisma.supportRequest.update({
         where: { id: jobId },
@@ -1524,6 +1525,7 @@ export async function cancelJob(
       { jobId },
       "JOB_CANCELLED",
     );
+    await openVacancyWindow(jobId, [userId]).catch((err) => console.error("[cancel] team broadcast failed:", err));
     return { cancelled: null, reopened: true };
   }
   if (["COMPLETED","CONFIRMED","CANCELLED"].includes(job!.status)) {
@@ -1556,8 +1558,6 @@ export async function cancelJob(
   // #65 — reliability attribution (before status flips)
   await attributeCancellation(job!, userId, activeRole);
 
-  const hoursToStart =
-    (new Date(job!.scheduledStartAt).getTime() - Date.now()) / (1000 * 60 * 60);
   // Booking flow spec: no automatic replacement post. The poster chooses the next step (repost, or pick a
   // previously rejected applicant who is still available) from the cancellation notice.
 
@@ -1591,34 +1591,7 @@ export async function cancelJob(
     );
   }
 
-  // SW doc Window 35 "Notify suitable replacement workers: Yes" — the
-  // job wasn't already auto-promoted (that only happens inside 4 hours of
-  // start), so open a fresh replacement request tiered by the time actually
-  // left until start (not the original job's tier — cancelling late shrinks
-  // the window) and alert any saved search that matches it, reusing the same
-  // clone shape the near-start auto-promotion path above already relies on.
-  let replacement = null;
-  if (input.notifyReplacements) {
-    replacement = await prisma.supportRequest.create({
-      data: cloneJobForReplacement(job!, { titlePrefix: "[REPLACEMENT] ", urgency: urgencyFromHoursToStart(hoursToStart), promotedFromCancellation: true }),
-    });
-    void notifyMatchingSavedSearches({
-      id:          replacement.id,
-      title:       replacement.title,
-      suburb:      replacement.suburb,
-      state:       replacement.state,
-      category:    replacement.category,
-      urgency:     replacement.urgency,
-      shiftType:   replacement.shiftType,
-      fundingType: replacement.fundingType,
-      isRecurring: replacement.isRecurring,
-    });
-    void reinvitePreviousApplicants(jobId, replacement.id, posterId, isConfirmedWorker ? userId : undefined).catch((err) =>
-      console.error("[replacement] re-invite previous applicants failed:", err),
-    );
-  }
-
-  return { cancelled: await prisma.supportRequest.findUnique({ where: { id: jobId } }), promoted: replacement };
+  return { cancelled: await prisma.supportRequest.findUnique({ where: { id: jobId } }), promoted: null };
 }
 
 // ─── Decline a confirmed selection (SW doc Window 30 "Decline") ───────────────
@@ -1665,13 +1638,6 @@ export async function declineAssignment(jobId: string, userId: string) {
 const TIER_LABEL: Record<JobUrgency, string> = {
   LAST_MINUTE: "Last Minute", URGENT: "Urgent", SHORT_NOTICE: "Short Notice", ROUTINE: "Routine",
 };
-
-function urgencyFromHoursToStart(hoursToStart: number): JobUrgency {
-  if (hoursToStart <= 2)  return "LAST_MINUTE";
-  if (hoursToStart <= 6)  return "URGENT";
-  if (hoursToStart <= 48) return "SHORT_NOTICE";
-  return "ROUTINE";
-}
 
 // Shared clone shape — used by cancelJob's automatic replacement promotion above
 // and by createReplacementRequest's manual "Find Replacement" flow below, so
@@ -2360,10 +2326,21 @@ export async function listApplications(jobId: string, userId: string, query: Lis
         if (sort === "rate") return (a.rate ?? Number.MAX_SAFE_INTEGER) - (b.rate ?? Number.MAX_SAFE_INTEGER);
         return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
       });
-  if (sort === "best" && ranked.length) ranked[0].bestMatch = true;
 
   const total = ranked.length;
-  const items = ranked.slice((page - 1) * pageSize, page * pageSize);
+  const stillChoosing = job!.status === "OPEN";
+  // Workers who took other work since responding are marked so the poster can't pick them.
+  const marked = await Promise.all(ranked.map(async (r) => ({
+    ...r,
+    unavailable: stillChoosing && r.applicantRole === "SUPPORT_WORKER" && ["INTERESTED", "SHORTLISTED", "REQUEST_FILLED"].includes(r.status)
+      ? await unavailableReason(r.applicantUserId, job!)
+      : null,
+  })));
+  if (sort === "best") {
+    marked.sort((a, b) => Number(!!a.unavailable) - Number(!!b.unavailable)); // busy applicants last
+    if (marked[0] && !marked[0].unavailable) marked[0].bestMatch = true;
+  }
+  const items = marked.slice((page - 1) * pageSize, page * pageSize);
   return { applications: items, total, page, pageSize };
 }
 
@@ -2478,8 +2455,8 @@ export async function selectApplicant(jobId: string, appId: string, posterId: st
 }
 
 // ─── After a cancellation: rebook a passed-over applicant (booking flow spec) ──
-// Candidates are applicants the poster passed over (DECLINED or REQUEST_FILLED). Only those still free for the
-// shift are listed or bookable. Picking one books them at once, exactly like a normal Participant/Coordinator pick.
+// Candidates are applicants the poster passed over (DECLINED or REQUEST_FILLED). Those no longer free for the
+// shift are listed greyed out and can't be booked. Picking one books them at once, exactly like a normal Participant/Coordinator pick.
 const PASSED_OVER_STATUSES = ["DECLINED", "REQUEST_FILLED"] as const;
 
 export async function listRebookCandidates(jobId: string, posterId: string) {
@@ -2491,16 +2468,10 @@ export async function listRebookCandidates(jobId: string, posterId: string) {
     where: { jobId, status: { in: [...PASSED_OVER_STATUSES] } },
     select: { id: true, applicantUserId: true, applicantRole: true, status: true, applicant: { select: { name: true } } },
   });
-  const available: { id: string; applicantUserId: string; applicantRole: UserRole; name: string; status: string }[] = [];
-  for (const a of apps) {
-    try {
-      await assertWorkerFreeAndEligible(a.applicantUserId, a.applicantRole, job!, a.applicant.name);
-    } catch {
-      continue; // not free for this shift: not shown
-    }
-    available.push({ id: a.id, applicantUserId: a.applicantUserId, applicantRole: a.applicantRole, name: a.applicant.name, status: a.status });
-  }
-  return available;
+  return Promise.all(apps.map(async (a) => ({
+    id: a.id, applicantUserId: a.applicantUserId, applicantRole: a.applicantRole, name: a.applicant.name, status: a.status,
+    unavailable: a.applicantRole === "SUPPORT_WORKER" ? await unavailableReason(a.applicantUserId, job!) : null,
+  })));
 }
 
 export async function rebookPassedOverApplicant(jobId: string, appId: string, posterId: string) {

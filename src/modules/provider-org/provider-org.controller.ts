@@ -11,9 +11,6 @@ import {
   updateBranchSchema,
   createAdministratorSchema,
   updateAdministratorSchema,
-  createTeamMemberSchema,
-  updateTeamMemberSchema,
-  confirmTeamMemberVerificationSchema,
   saveServiceLineSchema,
 } from "../../validators/provider-org.schema";
 
@@ -92,42 +89,10 @@ export async function removeAdministrator(req: Request, res: Response): Promise<
 
 // ─── Team Members ───────────────────────────────────────────────────────────
 
-export async function createTeamMember(req: Request, res: Response): Promise<void> {
-  if (!req.user) throw new UnauthorizedError();
-  const data = parse(createTeamMemberSchema, req.body);
-  const teamMember = await svc.createTeamMember(req.user.id, data, branchScope(req));
-  success(res, { teamMember }, 201);
-}
-
 export async function listTeamMembers(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   const teamMembers = await svc.listTeamMembers(req.user.id, branchScope(req));
   success(res, { teamMembers });
-}
-
-export async function updateTeamMember(req: Request, res: Response): Promise<void> {
-  if (!req.user) throw new UnauthorizedError();
-  const data = parse(updateTeamMemberSchema, req.body);
-  success(res, { teamMember: await svc.updateTeamMember(req.user.id, req.params.id, data, branchScope(req)) });
-}
-
-export async function removeTeamMember(req: Request, res: Response): Promise<void> {
-  if (!req.user) throw new UnauthorizedError();
-  await svc.removeTeamMember(req.user.id, req.params.id, branchScope(req));
-  success(res, { message: "Team Member removed" });
-}
-
-export async function resendTeamMemberVerification(req: Request, res: Response): Promise<void> {
-  if (!req.user) throw new UnauthorizedError();
-  const result = await svc.resendTeamMemberVerification(req.user.id, req.params.id);
-  success(res, result);
-}
-
-export async function confirmTeamMemberVerification(req: Request, res: Response): Promise<void> {
-  if (!req.user) throw new UnauthorizedError();
-  const data = parse(confirmTeamMemberVerificationSchema, req.body);
-  const teamMember = await svc.confirmTeamMemberVerification(req.user.id, req.params.id, data);
-  success(res, { teamMember });
 }
 
 // GET /provider-org/capacity

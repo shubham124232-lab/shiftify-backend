@@ -4,27 +4,20 @@
 // full independent User account). Capacity per tier is enforced Provider-wide
 // via the active org-tier Plan's maxAdministrators/maxTeamMembers/maxBranches.
 
-import crypto from "node:crypto";
 import { prisma } from "../../lib/prisma";
 import type { Prisma } from "@prisma/client";
 import { BadRequestError, ConflictError, NotFoundError, UnauthorizedError } from "../../lib/errors";
 import { ApiError } from "../../lib/errors";
 import { notify } from "../../lib/notify";
-import { devCodesEnabled } from "../../config/env";
 import { getActiveProviderOrgCaps } from "../subscriptions/subscription.service";
 import type {
   CreateBranchInput,
   UpdateBranchInput,
   CreateAdministratorInput,
   UpdateAdministratorInput,
-  CreateTeamMemberInput,
-  UpdateTeamMemberInput,
-  ConfirmTeamMemberVerificationInput,
   SaveServiceLineInput,
 } from "../../validators/provider-org.schema";
 
-const VERIFICATION_TTL_MINUTES = 10;
-const returnDevCode = (): boolean => devCodesEnabled;
 
 async function requireCaps(providerUserId: string) {
   const caps = await getActiveProviderOrgCaps(providerUserId);
@@ -109,7 +102,7 @@ export async function listBranches(providerUserId: string, scope?: BranchScope) 
   const branches = await prisma.providerBranch.findMany({
     where: { providerUserId, ...(scope ? { id: { in: scope } } : {}) },
     orderBy: { createdAt: "asc" },
-    include: { _count: { select: { administrators: true, teamMembers: true } } },
+    include: { _count: { select: { administrators: true, workerLinks: { where: { removedAt: null } } } } },
   });
   const names = await managerNames(providerUserId, branches.map((b) => b.managerUserId));
   return branches.map((b) => ({ ...b, managerName: b.managerUserId ? names.get(b.managerUserId) ?? null : null }));
@@ -122,10 +115,10 @@ export async function getBranch(providerUserId: string, branchId: string, scope?
     where: { id: branchId },
     include: {
       administrators: { include: { user: { select: { id: true, name: true, email: true } } } },
-      teamMembers: {
+      workerLinks: {
         where: { removedAt: null },
         orderBy: { createdAt: "asc" },
-        select: { id: true, name: true, mobile: true, skills: true, inviteStatus: true, locations: true, relationshipType: true },
+        select: { id: true, workerUserId: true, worker: { select: { id: true, name: true } } },
       },
     },
   });
@@ -144,7 +137,7 @@ export async function updateBranch(providerUserId: string, branchId: string, inp
     // Doc P15: deactivating a Branch with active work needs its ownership handled first; history stays.
     const [requests, people] = await Promise.all([
       prisma.supportRequest.count({ where: { branchId, status: { in: ["OPEN", "OFFERED", "ASSIGNED", "IN_PROGRESS"] }, scheduledStartAt: { gt: new Date() } } }),
-      prisma.providerTeamMember.count({ where: { branchId, removedAt: null } }),
+      prisma.providerWorkerLink.count({ where: { branchId, removedAt: null } }),
     ]);
     if (requests + people > 0) {
       if (!transferToBranchId) {
@@ -156,7 +149,7 @@ export async function updateBranch(providerUserId: string, branchId: string, inp
       if (!target || target.providerUserId !== providerUserId || !target.isActive) throw new BadRequestError("Choose an active Branch of your organisation to transfer to.");
       await prisma.$transaction([
         prisma.supportRequest.updateMany({ where: { branchId, status: { in: ["OPEN", "OFFERED", "ASSIGNED", "IN_PROGRESS"] }, scheduledStartAt: { gt: new Date() } }, data: { branchId: transferToBranchId } }),
-        prisma.providerTeamMember.updateMany({ where: { branchId, removedAt: null }, data: { branchId: transferToBranchId } }),
+        prisma.providerWorkerLink.updateMany({ where: { branchId, removedAt: null }, data: { branchId: transferToBranchId } }),
       ]);
     }
   }
@@ -167,17 +160,10 @@ export async function deleteBranch(providerUserId: string, branchId: string, sco
   assertBranchInScope(scope, branchId);
   const branch = await prisma.providerBranch.findUnique({ where: { id: branchId } });
   if (!branch || branch.providerUserId !== providerUserId) throw new NotFoundError("Branch not found");
-  // Deleting a Branch cascades to its Team Member rows, which would erase the
-  // record that keeps this period's capacity honest — so refuse while any are on it.
-  const caps = await getActiveProviderOrgCaps(providerUserId);
-  const stillCounted = await prisma.providerTeamMember.count({
-    where: {
-      branchId,
-      ...(caps ? { OR: [{ removedAt: null }, { removedAt: { gte: caps.periodStart } }] } : {}),
-    },
-  });
-  if (stillCounted > 0) {
-    throw new BadRequestError("This Branch still has Team Members assigned this billing period. Move or remove them first; removed members stay counted until the period ends.");
+  // Deleting a Branch cascades to its worker links, so refuse while any worker is linked to it.
+  const linked = await prisma.providerWorkerLink.count({ where: { branchId, removedAt: null } });
+  if (linked > 0) {
+    throw new BadRequestError("This Branch still has workers linked to it. Unlink or move them first.");
   }
   await prisma.providerBranch.delete({ where: { id: branchId } });
 }
@@ -358,195 +344,21 @@ export async function removeAdministrator(providerUserId: string, administratorI
 
 // ─── Team Members ───────────────────────────────────────────────────────────
 
-function generateCode(): string {
-  return String(crypto.randomInt(100_000, 1_000_000));
-}
-function hashCode(code: string): string {
-  return crypto.createHash("sha256").update(code).digest("hex");
-}
-
-export async function createTeamMember(providerUserId: string, input: CreateTeamMemberInput, scope?: BranchScope) {
-  const caps = await requireCaps(providerUserId);
-  assertBranchInScope(scope, input.branchId, "Branch does not belong to your organisation.");
-
-  const branch = await prisma.providerBranch.findUnique({ where: { id: input.branchId } });
-  if (!branch || branch.providerUserId !== providerUserId) throw new BadRequestError("Branch does not belong to your organisation.");
-  if (!branch.isActive) throw new BadRequestError("This Branch is deactivated. Activate it before adding Team Members.");
-
-  const existing = await prisma.providerTeamMember.findUnique({
-    where: { providerUserId_mobile: { providerUserId, mobile: input.mobile } },
-  });
-  if (existing && !existing.removedAt) throw new ConflictError("A Team Member with that mobile number already exists on your organisation.");
-
-  // Capacity is Provider-wide and counts each unique person once, including anyone
-  // removed earlier in this billing period — so removing and re-adding someone,
-  // or swapping people out, cannot be used to exceed the plan limit.
-  const alreadyCounted = !!existing?.removedAt && existing.removedAt >= caps.periodStart;
-  if (caps.maxTeamMembers != null && !alreadyCounted) {
-    const [rosterCount, managedCount] = await Promise.all([
-      prisma.providerTeamMember.count({
-        where: { providerUserId, OR: [{ removedAt: null }, { removedAt: { gte: caps.periodStart } }] },
-      }),
-      countManagedWorkers(providerUserId),
-    ]);
-    if (rosterCount + managedCount >= caps.maxTeamMembers) {
-      throw new ApiError(
-        403,
-        "SUBSCRIPTION_LIMIT",
-        `Your ${planLabel(caps.planKey)} plan allows up to ${caps.maxTeamMembers} Team Members per billing period, including anyone removed earlier in the period. Upgrade to add more.`,
-      );
-    }
-  }
-
-  if (existing?.removedAt) {
-    // Re-adding someone previously removed: restore the same row instead of creating a duplicate.
-    const restored = await prisma.providerTeamMember.update({
-      where: { id: existing.id },
-      data: {
-        removedAt: null, branchId: input.branchId, name: input.name, skills: input.skills ?? [],
-        email: input.email ?? null, relationshipType: input.relationshipType, locations: input.locations ?? [], consentAcknowledgedAt: new Date(),
-        languages: input.languages ?? [], credentialStatus: input.credentialStatus ?? null, experienceYears: input.experienceYears ?? null,
-        accessLevel: input.accessLevel ?? null, profileVisibility: input.profileVisibility ?? null,
-      },
-    });
-    const _dev_code = await sendVerificationEmail(restored.id, providerUserId);
-    return { ...(await autoApproveForTesting(restored)), _dev_code };
-  }
-
-  const teamMember = await prisma.providerTeamMember.create({
-    data: {
-      providerUserId,
-      branchId: input.branchId,
-      name: input.name,
-      mobile: input.mobile,
-      skills: input.skills ?? [],
-      email: input.email ?? null,
-      relationshipType: input.relationshipType,
-      locations: input.locations ?? [],
-      languages: input.languages ?? [],
-      credentialStatus: input.credentialStatus ?? null,
-      experienceYears: input.experienceYears ?? null,
-      accessLevel: input.accessLevel ?? null,
-      profileVisibility: input.profileVisibility ?? null,
-      consentAcknowledgedAt: new Date(),
-    },
-  });
-
-  const _dev_code = await sendVerificationEmail(teamMember.id, providerUserId);
-  return { ...(await autoApproveForTesting(teamMember)), _dev_code };
-}
-
-// TESTING ONLY: while dev codes are returned (local / staging with RETURN_DEV_OTP) a new Team Member is verified
-// automatically so the flow can be tested without an inbox. Email stays required. Real deployments verify by email code.
-async function autoApproveForTesting<T extends { id: string }>(member: T): Promise<T> {
-  if (!returnDevCode()) return member;
-  return prisma.providerTeamMember.update({
-    where: { id: member.id },
-    data: { inviteStatus: "VERIFIED", mobileVerifiedAt: new Date(), verificationCodeHash: null, verificationCodeExpiresAt: null },
-  }) as unknown as T;
-}
-
+// Team = managed workers linked to a Branch (ProviderWorkerLink). Roster members with no login were removed.
 export async function listTeamMembers(providerUserId: string, scope?: BranchScope) {
-  return prisma.providerTeamMember.findMany({
+  const links = await prisma.providerWorkerLink.findMany({
     where: { providerUserId, removedAt: null, ...(scope ? { branchId: { in: scope } } : {}) },
     orderBy: { createdAt: "asc" },
     select: {
-      id: true, name: true, mobile: true, skills: true, inviteStatus: true,
-      email: true, relationshipType: true, locations: true, languages: true, credentialStatus: true, experienceYears: true, accessLevel: true, profileVisibility: true,
-      mobileVerifiedAt: true, claimedByUserId: true, createdAt: true,
+      id: true, workerUserId: true, createdAt: true,
+      worker: { select: { id: true, name: true, status: true } },
       branch: { select: { id: true, name: true } },
     },
   });
-}
-
-export async function updateTeamMember(providerUserId: string, teamMemberId: string, input: UpdateTeamMemberInput, scope?: BranchScope) {
-  const member = await prisma.providerTeamMember.findUnique({ where: { id: teamMemberId } });
-  if (!member || member.providerUserId !== providerUserId || member.removedAt) throw new NotFoundError("Team Member not found");
-  assertBranchInScope(scope, member.branchId, "Team Member not found");
-  if (input.branchId) assertBranchInScope(scope, input.branchId, "Branch does not belong to your organisation.");
-  if (input.branchId && input.branchId !== member.branchId) {
-    const branch = await prisma.providerBranch.findUnique({ where: { id: input.branchId } });
-    if (!branch || branch.providerUserId !== providerUserId) throw new BadRequestError("Branch does not belong to your organisation.");
-    if (!branch.isActive) throw new BadRequestError("This Branch is deactivated.");
-  }
-  return prisma.providerTeamMember.update({
-    where: { id: teamMemberId },
-    data: input,
-    select: {
-      id: true, name: true, mobile: true, skills: true, inviteStatus: true,
-      email: true, relationshipType: true, locations: true, languages: true, credentialStatus: true, experienceYears: true, accessLevel: true, profileVisibility: true,
-      mobileVerifiedAt: true, claimedByUserId: true, createdAt: true,
-      branch: { select: { id: true, name: true } },
-    },
-  });
-}
-
-export async function removeTeamMember(providerUserId: string, teamMemberId: string, scope?: BranchScope) {
-  const member = await prisma.providerTeamMember.findUnique({ where: { id: teamMemberId } });
-  if (!member || member.providerUserId !== providerUserId || member.removedAt) throw new NotFoundError("Team Member not found");
-  assertBranchInScope(scope, member.branchId, "Team Member not found");
-  // Soft-remove: the row stays so the person still counts toward this period's capacity.
-  await prisma.providerTeamMember.update({ where: { id: teamMemberId }, data: { removedAt: new Date() } });
-}
-
-// Re-sends the mobile verification code (e.g. the first one expired).
-export async function resendTeamMemberVerification(providerUserId: string, teamMemberId: string) {
-  const member = await prisma.providerTeamMember.findUnique({ where: { id: teamMemberId } });
-  if (!member || member.providerUserId !== providerUserId) throw new NotFoundError("Team Member not found");
-  if (member.inviteStatus === "VERIFIED") throw new ConflictError("This Team Member is already verified.");
-  const _dev_code = await sendVerificationEmail(teamMemberId, providerUserId);
-  return { _dev_code };
-}
-
-// Team Member verification is by emailed code (no phone OTP). `mobileVerifiedAt` keeps its column name but now records
-// the moment the person confirmed their emailed code.
-async function sendVerificationEmail(teamMemberId: string, providerUserId: string): Promise<string | undefined> {
-  const member = await prisma.providerTeamMember.findUnique({ where: { id: teamMemberId } });
-  if (!member || member.providerUserId !== providerUserId) throw new NotFoundError("Team Member not found");
-  if (!member.email) throw new BadRequestError("Add an email address for this Team Member first. Verification codes are sent by email.");
-
-  const code = generateCode();
-  await prisma.providerTeamMember.update({
-    where: { id: teamMemberId },
-    data: {
-      verificationCodeHash: hashCode(code),
-      verificationCodeExpiresAt: new Date(Date.now() + VERIFICATION_TTL_MINUTES * 60 * 1_000),
-    },
-  });
-
-  await notify.sendEmail(
-    member.email,
-    "Your Shiftify verification code",
-    `You've been added as a Team Member. Your verification code is ${code}. It is valid for ${VERIFICATION_TTL_MINUTES} minutes.`,
-  );
-
-  return returnDevCode() ? code : undefined;
-}
-
-export async function confirmTeamMemberVerification(
-  providerUserId: string,
-  teamMemberId: string,
-  input: ConfirmTeamMemberVerificationInput,
-) {
-  const member = await prisma.providerTeamMember.findUnique({ where: { id: teamMemberId } });
-  if (!member || member.providerUserId !== providerUserId) throw new NotFoundError("Team Member not found");
-  if (member.inviteStatus === "VERIFIED") throw new ConflictError("This Team Member is already verified.");
-  if (!member.verificationCodeHash || !member.verificationCodeExpiresAt || member.verificationCodeExpiresAt < new Date()) {
-    throw new UnauthorizedError("No active verification code — resend one.");
-  }
-  if (hashCode(input.code) !== member.verificationCodeHash) {
-    throw new UnauthorizedError("Incorrect code.");
-  }
-
-  return prisma.providerTeamMember.update({
-    where: { id: teamMemberId },
-    data: {
-      inviteStatus: "VERIFIED",
-      mobileVerifiedAt: new Date(),
-      verificationCodeHash: null,
-      verificationCodeExpiresAt: null,
-    },
-  });
+  return links.map((l) => ({
+    id: l.id, workerUserId: l.workerUserId, name: l.worker.name, status: l.worker.status,
+    branch: l.branch, createdAt: l.createdAt,
+  }));
 }
 
 // Plan limits and current usage for the Internal Workforce screen (PR-W04). Usage
@@ -555,17 +367,14 @@ export async function confirmTeamMemberVerification(
 export async function getCapacitySummary(providerUserId: string) {
   const caps = await getActiveProviderOrgCaps(providerUserId);
   if (!caps) return null;
-  const [rosterMembers, managedWorkers, administrators, branches] = await Promise.all([
-    prisma.providerTeamMember.count({
-      where: { providerUserId, OR: [{ removedAt: null }, { removedAt: { gte: caps.periodStart } }] },
-    }),
+  const [managedWorkers, administrators, branches] = await Promise.all([
     countManagedWorkers(providerUserId),
     prisma.providerAdministrator.count({ where: { providerUserId, status: { in: SEAT_STATUSES } } }),
     prisma.providerBranch.count({ where: { providerUserId } }),
   ]);
   return {
     planLabel: planLabel(caps.planKey),
-    teamMembers:    { used: rosterMembers + managedWorkers, max: caps.maxTeamMembers },
+    teamMembers:    { used: managedWorkers, max: caps.maxTeamMembers },
     administrators: { used: administrators, max: caps.maxAdministrators },
     branches:       { used: branches,       max: caps.maxBranches },
   };

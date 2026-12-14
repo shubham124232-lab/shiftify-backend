@@ -43,11 +43,6 @@ router.delete("/administrators/:id", asyncHandler(ctrl.removeAdministrator));
 router.post("/administrators/:id/resend", asyncHandler(ctrl.resendAdministratorInvite));
 router.post("/administrators/:id/revoke", asyncHandler(ctrl.revokeAdministratorInvite));
 
-router.post("/team-members", asyncHandler(ctrl.createTeamMember));
 router.get("/team-members", asyncHandler(ctrl.listTeamMembers));
-router.patch("/team-members/:id", asyncHandler(ctrl.updateTeamMember));
-router.delete("/team-members/:id", asyncHandler(ctrl.removeTeamMember));
-router.post("/team-members/:id/verify/resend", asyncHandler(ctrl.resendTeamMemberVerification));
-router.post("/team-members/:id/verify/confirm", asyncHandler(ctrl.confirmTeamMemberVerification));
 
 export default router;

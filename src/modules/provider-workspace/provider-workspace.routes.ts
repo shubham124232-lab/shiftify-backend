@@ -19,7 +19,6 @@ router.get("/promotions",             requireRole("PROVIDER"), asyncHandler(ctrl
 router.put("/confirmed-starts/:jobId",   requireRole("PROVIDER"), asyncHandler(ctrl.putServiceStart));
 router.get("/team-availability",      requireRole("PROVIDER"), asyncHandler(ctrl.getTeamAvailability));
 router.post("/team-availability/requests",       requireRole("PROVIDER"), asyncHandler(ctrl.createAvailabilityRequest));
-router.patch("/team-availability/replies/:id",   requireRole("PROVIDER"), asyncHandler(ctrl.recordRosterReply));
 
 router.post("/internal-offers",                  requireRole("PROVIDER"), asyncHandler(ctrl.createInternalOffer));
 router.patch("/internal-offers/:id/response",    requireRole("PROVIDER"), asyncHandler(ctrl.recordInternalOfferResponse));

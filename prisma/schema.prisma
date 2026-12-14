@@ -403,8 +403,6 @@ model User {
   providerBranches          ProviderBranch[]        @relation("ProviderBranches")
   providerAdministratorOrgs ProviderAdministrator[] @relation("ProviderAdminOrg")
   administratorRoles        ProviderAdministrator[] @relation("ProviderAdminPerson")
-  providerTeamMembers       ProviderTeamMember[]    @relation("ProviderTeamMembers")
-  claimedTeamMemberships    ProviderTeamMember[]    @relation("ProviderTeamMemberClaimedBy")
   // M2 (approved 2026-12-08): managed worker ↔ branch links (see ProviderWorkerLink).
   workerLinksAsOrg          ProviderWorkerLink[]    @relation("ProviderWorkerLinkOrg")
   workerLinksAsWorker       ProviderWorkerLink[]    @relation("ProviderWorkerLinkWorker")
@@ -2318,7 +2316,6 @@ model ProviderBranch {
   serviceRadiusKm    Int?
 
   administrators ProviderAdministrator[]
-  teamMembers    ProviderTeamMember[]
   workerLinks    ProviderWorkerLink[]
   // Booking flow spec: the Provider sets hours per branch (not per worker). Empty = no hours restriction.
   hours          BranchAvailability[]
@@ -2416,51 +2413,6 @@ model ProviderAdministrator {
 // distinct from an independent Support Worker's own User account. One worker
 // attached to several Branches still counts once toward Plan.maxTeamMembers
 // (uniqueness on [providerUserId, mobile], not on a per-Branch join row).
-model ProviderTeamMember {
-  id                        String         @id @default(uuid())
-  providerUserId            String
-  provider                  User           @relation("ProviderTeamMembers", fields: [providerUserId], references: [id], onDelete: Cascade)
-  branchId                  String
-  branch                    ProviderBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  name                      String
-  mobile                    String
-  skills                    String[]       @default([])
-  // Provider doc PR-W02 invite details (additive).
-  email                     String?
-  relationshipType          String? // EMPLOYEE | CONTRACTOR | OTHER
-  locations                 String[]       @default([])
-  // Provider doc P19 (additive): languages, credential review state and years of relevant experience.
-  languages                 String[]       @default([])
-  credentialStatus          String? // CURRENT | NEEDS_REVIEW | NOT_PROVIDED
-  experienceYears           Int?
-  // PR-W02 (additive): what the member may do in the organisation, and who may see their profile.
-  accessLevel               String? // STANDARD | LIMITED
-  profileVisibility         String? // ORGANISATION_ONLY | VISIBLE_TO_PARTICIPANTS
-  consentAcknowledgedAt     DateTime? // Provider confirmed the worker consents to the organisational link
-  inviteStatus              String         @default("PENDING") // PENDING | VERIFIED
-  mobileVerifiedAt          DateTime?
-  // Mobile-verification code state (§4.4) — hashed like VerificationCode, but
-  // kept on this row directly since ProviderTeamMember has no User/userId of
-  // its own to hang a VerificationCode row off.
-  verificationCodeHash      String?
-  verificationCodeExpiresAt DateTime?
-  // Set only if this person later signs up for their own independent Support
-  // Worker account — records the fact only, per §4.4 item 25 ("personal
-  // marketplace activity remains separate"); does not merge any data.
-  // Set when the Provider removes the member. The row is kept so a member who was
-  // added this billing period still counts toward capacity (delete-and-replace
-  // must not bypass the limit, Pricing V2 §5.3). Null = currently on the team.
-  removedAt                 DateTime?
-  claimedByUserId           String?
-  claimedByUser             User?          @relation("ProviderTeamMemberClaimedBy", fields: [claimedByUserId], references: [id], onDelete: SetNull)
-  createdAt                 DateTime       @default(now())
-
-  workerLinks               ProviderWorkerLink[]
-
-  @@unique([providerUserId, mobile])
-  @@index([providerUserId])
-  @@index([branchId])
-}
 
 // ───────────────────────────────────────────────────────────────────────────
 // Pricing V2 §8 — Featured Shift: a paid pin/label on one job post, tier-priced
@@ -2469,8 +2421,7 @@ model ProviderTeamMember {
 // ───────────────────────────────────────────────────────────────────────────
 
 // M2 (approved 2026-12-08): link between a managed Worker account and a branch of its Provider organisation.
-// One row per worker-branch pair, so one worker can serve several branches. ProviderTeamMember stays the roster
-// record (one branch per row, unique on providerUserId+mobile) and is untouched except for this optional back-link.
+// One row per worker-branch pair, so one worker can serve several branches. The former roster model was removed; worker links are the team record
 // claimedByUserId (independent claim) is NOT used here. Never backfilled: existing workers stay unlinked until an
 // owner or administrator links them on the Team screen. removedAt soft-removes a link.
 model ProviderWorkerLink {
@@ -2481,8 +2432,6 @@ model ProviderWorkerLink {
   worker          User                @relation("ProviderWorkerLinkWorker", fields: [workerUserId], references: [id], onDelete: Cascade)
   branchId        String
   branch          ProviderBranch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  teamMemberId    String?
-  teamMember      ProviderTeamMember? @relation(fields: [teamMemberId], references: [id], onDelete: SetNull)
   createdByUserId String?
   createdBy       User?               @relation("ProviderWorkerLinkCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
   createdAt       DateTime            @default(now())
@@ -2559,7 +2508,6 @@ model TeamAvailabilityReply {
   request      TeamAvailabilityRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
   memberType   String // MANAGED | ROSTER
   memberUserId String? // managed worker's login user
-  teamMemberId String? // roster member
   memberName   String
   status       String   @default("PENDING") // PENDING | AVAILABLE | CONDITIONS | UNAVAILABLE
   conditionsNote String? // what the worker needs when status is CONDITIONS
@@ -2579,7 +2527,6 @@ model InternalShiftOffer {
   job            SupportRequest @relation(fields: [jobId], references: [id], onDelete: Cascade)
   memberType     String // MANAGED | ROSTER
   memberUserId   String?
-  teamMemberId   String?
   memberName     String
   status         String         @default("PENDING") // PENDING | ACCEPTED | DECLINED | EXPIRED
   offeredRate    Decimal?       @db.Decimal(8, 2)

@@ -43,7 +43,7 @@ export async function getReports(req: Request, res: Response): Promise<void> {
   success(res, { report: await svc.reports(uid(req), q.from, q.to) });
 }
 
-export async function getTeamAvailability(req: Request, res: Response): Promise<void> { success(res, await svc.teamAvailability(uid(req))); }
+export async function getTeamAvailability(req: Request, res: Response): Promise<void> { success(res, await svc.teamAvailability(uid(req), typeof req.query.jobId === "string" ? req.query.jobId : undefined)); }
 
 const createRequestSchema = z.object({
   jobId: z.string().uuid().optional(),
@@ -62,10 +62,6 @@ const replySchema = z.object({
   conditionsNote: z.string().trim().max(500).optional(),
 }).strict().refine((v) => v.status !== "CONDITIONS" || !!v.conditionsNote, { message: "Say what conditions apply", path: ["conditionsNote"] });
 
-export async function recordRosterReply(req: Request, res: Response): Promise<void> {
-  const { status, conditionsNote } = parse(replySchema, req.body);
-  success(res, { reply: await svc.recordRosterReply(uid(req), req.params.id, status, conditionsNote) });
-}
 
 export async function getMyAvailabilityRequests(req: Request, res: Response): Promise<void> {
   success(res, { requests: await svc.myAvailabilityRequests(uid(req)) });

@@ -3,11 +3,12 @@
 // tables are the Team Availability request/reply pair.
 
 import { offerDeadline, offerIsLive, OFFER_EXPIRED_MESSAGE } from "../../lib/offer-window";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { notify } from "../../lib/notify";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "../../lib/errors";
 import { missingRequiredDocs } from "../../middleware/marketplace.middleware";
-import { confirmedSlotCount, offerStage, offerData } from "../jobs/provider-staffing";
+import { confirmedSlotCount, offerStage, offerData, unavailableReason } from "../jobs/provider-staffing";
 import { providerServiceCategories, categoryLabel } from "../../lib/provider-categories";
 import { devCodesEnabled } from "../../config/env";
 
@@ -167,11 +168,8 @@ export async function saveServiceStart(
   if (!job) throw new NotFoundError("Request not found");
   if (job.selectedApplicantUserId !== userId) throw new ForbiddenError("Only the Provider whose proposal was accepted can record intake");
   if (input.nominatedWorkerId) {
-    const [managed, roster] = await Promise.all([
-      prisma.user.findFirst({ where: { id: input.nominatedWorkerId, parentUserId: userId }, select: { id: true } }),
-      prisma.providerTeamMember.findFirst({ where: { id: input.nominatedWorkerId, providerUserId: userId, removedAt: null }, select: { id: true } }),
-    ]);
-    if (!managed && !roster) throw new BadRequestError("The nominated worker must be on your internal team.");
+    const managed = await prisma.user.findFirst({ where: { id: input.nominatedWorkerId, parentUserId: userId }, select: { id: true } });
+    if (!managed) throw new BadRequestError("The nominated worker must be on your internal team.");
   }
   const data = {
     ...(input.agreedStartAt !== undefined ? { agreedStartAt: input.agreedStartAt ? new Date(input.agreedStartAt) : null } : {}),
@@ -335,7 +333,7 @@ export async function reports(userId: string, fromIso?: string, toIso?: string) 
     prisma.directInquiry.count({ where: { recipientUserId: userId, parentInquiryId: null, status: "CONVERTED", createdAt: range } }),
     prisma.jobApplication.count({ where: { job: { postedByUserId: userId }, createdAt: range } }),
     prisma.jobApplication.count({ where: { applicantUserId: userId, createdAt: range } }),
-    prisma.providerTeamMember.count({ where: { providerUserId: userId, removedAt: null } }),
+    prisma.providerWorkerLink.count({ where: { providerUserId: userId, removedAt: null } }),
     prisma.user.count({ where: { parentUserId: userId, accountType: "MANAGED", roles: { some: { role: "SUPPORT_WORKER" } } } }),
     prisma.providerListing.findMany({ where: { providerUserId: userId, listingCategory: "SERVICE", status: "ACTIVE" }, select: { openSlots: true } }),
     prisma.providerListing.count({ where: { providerUserId: userId, listingCategory: "HOUSING", status: "ACTIVE" } }),
@@ -398,26 +396,27 @@ export async function promotions(userId: string) {
 
 // ─── Team Availability ───────────────────────────────────────────────────────
 
-export async function teamAvailability(providerUserId: string) {
+export async function teamAvailability(providerUserId: string, jobId?: string) {
   const now = new Date();
+  const forJob = jobId ? await providerJob(providerUserId, jobId) : null;
   const managed = await prisma.user.findMany({
     where: { parentUserId: providerUserId, accountType: "MANAGED", roles: { some: { role: "SUPPORT_WORKER" } } },
     select: { id: true, name: true, status: true, workerProfile: { select: { isAvailableNow: true, availableNowUntil: true, servicesOffered: true } } },
     orderBy: { name: "asc" },
   });
   const managedIds = managed.map((m) => m.id);
-  const [live, upcoming, roster, requests] = await Promise.all([
+  const [live, upcoming, requests] = await Promise.all([
     managedIds.length ? prisma.supportRequest.findMany({ where: { assignedWorkerUserId: { in: managedIds }, status: "IN_PROGRESS" }, select: { assignedWorkerUserId: true } }) : [],
     managedIds.length ? prisma.supportRequest.findMany({ where: { assignedWorkerUserId: { in: managedIds }, status: { in: ["ASSIGNED", "CONFIRMED"] }, scheduledStartAt: { gt: now } }, select: { assignedWorkerUserId: true } }) : [],
-    prisma.providerTeamMember.findMany({
-      where: { providerUserId, removedAt: null }, orderBy: { name: "asc" },
-      select: { id: true, name: true, inviteStatus: true, locations: true, skills: true, relationshipType: true, accessLevel: true, languages: true, credentialStatus: true, experienceYears: true, branch: { select: { name: true } } },
-    }),
     prisma.teamAvailabilityRequest.findMany({ where: { providerUserId }, orderBy: { createdAt: "desc" }, take: 20, include: { replies: { orderBy: { memberName: "asc" } } } }),
   ]);
   const onShift = new Set(live.map((j) => j.assignedWorkerUserId));
   const upcomingBy = new Map<string, number>();
   for (const j of upcoming) if (j.assignedWorkerUserId) upcomingBy.set(j.assignedWorkerUserId, (upcomingBy.get(j.assignedWorkerUserId) ?? 0) + 1);
+
+  const unavailable = new Map(
+    forJob ? await Promise.all(managed.map(async (m) => [m.id, await unavailableReason(m.id, forJob)] as const)) : [],
+  );
 
   return {
     members: [
@@ -426,18 +425,21 @@ export async function teamAvailability(providerUserId: string) {
         const status = m.status !== "ACTIVE" ? "INVITED" : onShift.has(m.id) ? "ON_SHIFT" : availableNow ? "AVAILABLE" : "NOT_SET";
         const so = m.workerProfile?.servicesOffered;
         const skills = Array.isArray(so) ? so.filter((x): x is string => typeof x === "string").map(categoryLabel) : [];
-        return { key: `M:${m.id}`, name: m.name, kind: "MANAGED" as const, branch: null as string | null, skills, status, upcomingAssignments: upcomingBy.get(m.id) ?? 0, relationship: "Worker with login", access: "Personal assignment access", languages: [] as string[], credentialStatus: null as string | null, experienceYears: null as number | null };
+        return { key: `M:${m.id}`, unavailable: unavailable.get(m.id) ?? null, name: m.name, kind: "MANAGED" as const, branch: null as string | null, skills, status, upcomingAssignments: upcomingBy.get(m.id) ?? 0, relationship: "Worker with login", access: "Personal assignment access", languages: [] as string[], credentialStatus: null as string | null, experienceYears: null as number | null };
       }),
-      ...roster.map((m) => ({
-        key: `R:${m.id}`, name: m.name, kind: "ROSTER" as const, branch: m.branch.name, skills: m.skills.map((k) => (/^[A-Z0-9_]+$/.test(k) ? categoryLabel(k) : k)), // codes become labels; typed labels stay as entered
-        status: m.inviteStatus === "VERIFIED" ? "VERIFIED" : "INVITED", upcomingAssignments: 0,
-        relationship: m.relationshipType === "CONTRACTOR" ? "Contractor" : m.relationshipType === "OTHER" ? "Agency relationship" : "Employee",
-        access: m.accessLevel === "LIMITED" ? "Limited access" : "Personal assignment access",
-        languages: m.languages, credentialStatus: m.credentialStatus, experienceYears: m.experienceYears,
-      })),
     ],
     requests,
   };
+}
+
+/** A request this Provider posted, or one it was booked for. */
+async function providerJob(providerUserId: string, jobId: string) {
+  const job = await prisma.supportRequest.findFirst({
+    where: { id: jobId, OR: [{ postedByUserId: providerUserId }, { selectedApplicantUserId: providerUserId }] },
+    select: { id: true, title: true, scheduledStartAt: true, scheduledEndAt: true },
+  });
+  if (!job) throw new NotFoundError("That shift was not found.");
+  return job;
 }
 
 export async function createAvailabilityRequest(
@@ -448,8 +450,7 @@ export async function createAvailabilityRequest(
   let startsAt: Date | null = null;
   let endsAt: Date | null = null;
   if (input.jobId) {
-    const job = await prisma.supportRequest.findUnique({ where: { id: input.jobId }, select: { postedByUserId: true, title: true, scheduledStartAt: true, scheduledEndAt: true } });
-    if (!job || job.postedByUserId !== providerUserId) throw new NotFoundError("That shift was not found.");
+    const job = await providerJob(providerUserId, input.jobId);
     title = title || job.title;
     startsAt = job.scheduledStartAt;
     endsAt = job.scheduledEndAt;
@@ -457,22 +458,17 @@ export async function createAvailabilityRequest(
   if (!title) throw new BadRequestError("Choose a shift or give the request a title.");
   if (input.memberKeys.length === 0) throw new BadRequestError("Choose at least one team member.");
 
+  // Every team member has a login, so only managed workers can be asked.
   const managedIds = input.memberKeys.filter((k) => k.startsWith("M:")).map((k) => k.slice(2));
-  const rosterIds = input.memberKeys.filter((k) => k.startsWith("R:")).map((k) => k.slice(2));
-  const [managed, roster] = await Promise.all([
-    managedIds.length ? prisma.user.findMany({ where: { id: { in: managedIds }, parentUserId: providerUserId, accountType: "MANAGED" }, select: { id: true, name: true } }) : [],
-    rosterIds.length ? prisma.providerTeamMember.findMany({ where: { id: { in: rosterIds }, providerUserId, removedAt: null }, select: { id: true, name: true } }) : [],
-  ]);
-  if (managed.length !== managedIds.length || roster.length !== rosterIds.length) throw new BadRequestError("One or more people are not on your team.");
+  if (managedIds.length !== input.memberKeys.length) throw new BadRequestError("Only team members with a login can be asked.");
+  const managed = await prisma.user.findMany({ where: { id: { in: managedIds }, parentUserId: providerUserId, accountType: "MANAGED" }, select: { id: true, name: true } });
+  if (managed.length !== managedIds.length) throw new BadRequestError("One or more people are not on your team.");
 
   const request = await prisma.teamAvailabilityRequest.create({
     data: {
       providerUserId, jobId: input.jobId ?? null, title, startsAt, endsAt, message: input.message?.trim() || null,
       replies: {
-        create: [
-          ...managed.map((m) => ({ memberType: "MANAGED", memberUserId: m.id, memberName: m.name })),
-          ...roster.map((m) => ({ memberType: "ROSTER", teamMemberId: m.id, memberName: m.name })),
-        ],
+        create: managed.map((m) => ({ memberType: "MANAGED", memberUserId: m.id, memberName: m.name })),
       },
     },
     include: { replies: true },
@@ -487,15 +483,6 @@ export async function createAvailabilityRequest(
   return request;
 }
 
-// The Provider records the answer of a roster (mobile-only) member, e.g. after a phone call.
-export async function recordRosterReply(providerUserId: string, replyId: string, status: "AVAILABLE" | "CONDITIONS" | "UNAVAILABLE", conditionsNote?: string) {
-  const reply = await prisma.teamAvailabilityReply.findUnique({ where: { id: replyId }, include: { request: { select: { providerUserId: true } } } });
-  if (!reply || reply.request.providerUserId !== providerUserId) throw new NotFoundError("Reply not found");
-  // Login workers reply for themselves; the Provider may only preview their answer on staging.
-  if (reply.memberType !== "ROSTER" && !devCodesEnabled) throw new ForbiddenError("Managed workers reply for themselves.");
-  return prisma.teamAvailabilityReply.update({ where: { id: replyId }, data: { status, conditionsNote: status === "CONDITIONS" ? conditionsNote ?? null : null, respondedAt: new Date() } });
-}
-
 // Managed worker side: requests addressed to me, newest first.
 // ─── Internal shift offers (Provider doc P30) ─────────────────────────────────
 
@@ -508,33 +495,28 @@ export async function createInternalOffer(providerUserId: string, input: { jobId
   if (job.status !== "OPEN") throw new BadRequestError("Offers can only be sent for a live, open shift.");
   if (job.scheduledStartAt <= new Date()) throw new BadRequestError("This shift has already started.");
 
-  const isManaged = input.memberKey.startsWith("M:");
-  const isRoster = input.memberKey.startsWith("R:");
-  if (!isManaged && !isRoster) throw new BadRequestError("Choose a team member.");
+  // Every team member has a login, so only managed workers can be offered a shift.
+  if (!input.memberKey.startsWith("M:")) throw new BadRequestError("Only team members with a login can be offered a shift.");
   const id = input.memberKey.slice(2);
-  const member = isManaged
-    ? await prisma.user.findFirst({ where: { id, parentUserId: providerUserId, accountType: "MANAGED" }, select: { id: true, name: true } })
-    : await prisma.providerTeamMember.findFirst({ where: { id, providerUserId, removedAt: null }, select: { id: true, name: true } });
+  const member = await prisma.user.findFirst({ where: { id, parentUserId: providerUserId, accountType: "MANAGED" }, select: { id: true, name: true } });
   if (!member) throw new BadRequestError("That person is not on your team.");
 
   const existing = await prisma.internalShiftOffer.findFirst({
-    where: { jobId: input.jobId, providerUserId, status: "PENDING", ...(isManaged ? { memberUserId: id } : { teamMemberId: id }) },
+    where: { jobId: input.jobId, providerUserId, status: "PENDING", memberUserId: id },
     select: { id: true },
   });
   if (existing) throw new BadRequestError("An offer to this person is already pending for this shift.");
 
   const offer = await prisma.internalShiftOffer.create({
     data: {
-      providerUserId, jobId: input.jobId, memberType: isManaged ? "MANAGED" : "ROSTER",
-      memberUserId: isManaged ? id : null, teamMemberId: isManaged ? null : id, memberName: member.name,
+      providerUserId, jobId: input.jobId, memberType: "MANAGED",
+      memberUserId: id, memberName: member.name,
       offeredRate: job.budgetPerHour,
     },
   });
-  if (isManaged) {
-    await notify.sendPushNotification(id, "Shift offer from your organisation",
-      "Your organisation sent you a shift offer. Open your dashboard to accept or decline — accepting confirms the shift.",
-      { offerId: offer.id }, "TEAM_AVAILABILITY_REQUEST").catch(() => undefined);
-  }
+  await notify.sendPushNotification(id, "Shift offer from your organisation",
+    "Your organisation sent you a shift offer. Open your dashboard to accept or decline — accepting confirms the shift.",
+    { offerId: offer.id }, "TEAM_AVAILABILITY_REQUEST").catch(() => undefined);
   return offer;
 }
 
@@ -585,13 +567,15 @@ export async function confirmInternalOffer(providerUserId: string, offerId: stri
   if (offer.status !== "ACCEPTED") throw new BadRequestError("Only an accepted offer can be confirmed. The worker has not accepted yet.");
   const job = offer.job;
   // The team window (opened when the Provider accepted the booking) fills the Provider's existing booking.
-  const windowed = offer.windowExpiresAt !== null;
+  // A window on the Provider's own reopened vacancy fills a slot instead, like any internal offer.
+  const vacancy = job.status === "OPEN" && job.postedByUserId === providerUserId;
+  const windowed = offer.windowExpiresAt !== null && !vacancy;
+  if (offer.windowExpiresAt && offer.windowExpiresAt <= new Date()) {
+    await prisma.internalShiftOffer.update({ where: { id: offerId }, data: { status: "EXPIRED" } });
+    throw new BadRequestError(`The ${WORKER_WINDOW_MS[job.urgency] / 60000}-minute window for this shift has closed.`);
+  }
   if (windowed) {
     if (job.status !== "ASSIGNED" || job.assignedWorkerUserId) throw new ConflictError("Another worker has already accepted this shift.");
-    if (offer.windowExpiresAt! <= new Date()) {
-      await prisma.internalShiftOffer.update({ where: { id: offerId }, data: { status: "EXPIRED" } });
-      throw new BadRequestError(`The ${WORKER_WINDOW_MS[job.urgency] / 60000}-minute window for this shift has closed.`);
-    }
   } else {
     if (job.postedByUserId !== providerUserId) throw new ForbiddenError("This is not your request.");
     if (job.status !== "OPEN") throw new BadRequestError("This request is no longer open for confirmation.");
@@ -610,14 +594,6 @@ export async function confirmInternalOffer(providerUserId: string, offerId: stri
       select: { title: true },
     });
     if (clash) throw new ConflictError(`${offer.memberName} already has an overlapping assignment ("${clash.title}").`);
-  } else if (offer.teamMemberId) {
-    const member = await prisma.providerTeamMember.findFirst({ where: { id: offer.teamMemberId, providerUserId, removedAt: null }, select: { inviteStatus: true } });
-    if (!member) throw new ForbiddenError("That person is no longer on your team.");
-    const clash = await prisma.internalShiftOffer.findFirst({
-      where: { teamMemberId: offer.teamMemberId, status: "CONFIRMED", job: { scheduledStartAt: { lt: job.scheduledEndAt }, scheduledEndAt: { gt: job.scheduledStartAt } } },
-      select: { job: { select: { title: true } } },
-    });
-    if (clash) throw new ConflictError(`${offer.memberName} already has an overlapping assignment ("${clash.job.title}").`);
   }
 
   if (windowed && offer.memberUserId) {
@@ -724,13 +700,32 @@ export const WORKER_WINDOW_MS: Record<"LAST_MINUTE" | "URGENT" | "SHORT_NOTICE" 
 export async function openWorkerWindow(jobId: string, excludeUserIds: string[] = []) {
   const job = await prisma.supportRequest.findUnique({
     where: { id: jobId },
-    select: { title: true, status: true, urgency: true, scheduledStartAt: true, budgetPerHour: true, selectedApplicantUserId: true, assignedWorkerUserId: true },
+    select: { title: true, status: true, urgency: true, scheduledStartAt: true, scheduledEndAt: true, budgetPerHour: true, selectedApplicantUserId: true, assignedWorkerUserId: true },
   });
   if (!job || !job.selectedApplicantUserId || job.assignedWorkerUserId || job.status !== "ASSIGNED") return;
   if (job.scheduledStartAt <= new Date()) return;
+  return sendWindowOffers({ ...job, id: jobId }, job.selectedApplicantUserId, excludeUserIds);
+}
+
+/** A worker slot reopened on a request the Provider posted itself: the free managed workers are asked, first accept wins. */
+export async function openVacancyWindow(jobId: string, excludeUserIds: string[] = []) {
+  const job = await prisma.supportRequest.findUnique({
+    where: { id: jobId },
+    select: { id: true, title: true, status: true, urgency: true, scheduledStartAt: true, scheduledEndAt: true, budgetPerHour: true, postedByUserId: true, workersRequired: true },
+  });
+  if (!job || job.status !== "OPEN" || job.scheduledStartAt <= new Date()) return 0;
+  if ((await confirmedSlotCount(jobId)) >= job.workersRequired) return 0;
+  return sendWindowOffers(job, job.postedByUserId, excludeUserIds);
+}
+
+async function sendWindowOffers(
+  job: { id: string; title: string; urgency: keyof typeof WORKER_WINDOW_MS; scheduledStartAt: Date; scheduledEndAt: Date; budgetPerHour: Prisma.Decimal | null },
+  providerUserId: string,
+  excludeUserIds: string[],
+) {
+  const jobId = job.id;
   const windowMs = WORKER_WINDOW_MS[job.urgency];
   const windowMinutes = windowMs / 60000;
-  const providerUserId = job.selectedApplicantUserId;
   const workers = await prisma.user.findMany({
     where: { parentUserId: providerUserId, accountType: "MANAGED", status: "ACTIVE", id: { notIn: excludeUserIds } },
     select: { id: true, name: true },
@@ -745,6 +740,7 @@ export async function openWorkerWindow(jobId: string, excludeUserIds: string[] =
   let sent = 0;
   for (const w of workers) {
     if (skip.has(w.id)) continue;
+    if (await unavailableReason(w.id, job)) continue; // booked or outside their hours
     const offer = await prisma.internalShiftOffer.create({
       data: { providerUserId, jobId, memberType: "MANAGED", memberUserId: w.id, memberName: w.name, offeredRate: job.budgetPerHour, windowExpiresAt: expiresAt },
     });
@@ -764,17 +760,20 @@ export async function openWorkerWindow(jobId: string, excludeUserIds: string[] =
 export async function expireWorkerWindows() {
   const due = await prisma.internalShiftOffer.findMany({
     where: { status: "PENDING", windowExpiresAt: { lte: new Date() } },
-    select: { id: true, jobId: true },
+    select: { id: true, jobId: true, providerUserId: true },
   });
   if (due.length === 0) return;
   await prisma.internalShiftOffer.updateMany({ where: { id: { in: due.map((d) => d.id) }, status: "PENDING" }, data: { status: "EXPIRED", respondedAt: new Date() } });
   for (const jobId of [...new Set(due.map((d) => d.jobId))]) {
-    const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { title: true, status: true, urgency: true, assignedWorkerUserId: true, selectedApplicantUserId: true } });
-    if (!job || job.assignedWorkerUserId || job.status !== "ASSIGNED" || !job.selectedApplicantUserId) continue;
+    const job = await prisma.supportRequest.findUnique({ where: { id: jobId }, select: { title: true, status: true, urgency: true, assignedWorkerUserId: true, selectedApplicantUserId: true, postedByUserId: true } });
+    const providerUserId = due.find((d) => d.jobId === jobId)!.providerUserId;
+    const bookingOpen = !!job && job.status === "ASSIGNED" && !job.assignedWorkerUserId && job.selectedApplicantUserId === providerUserId;
+    const vacancyOpen = !!job && job.status === "OPEN" && job.postedByUserId === providerUserId;
+    if (!job || (!bookingOpen && !vacancyOpen)) continue;
     const stillOpen = await prisma.internalShiftOffer.count({ where: { jobId, status: "PENDING", windowExpiresAt: { not: null } } });
     if (stillOpen === 0) {
       const mins = WORKER_WINDOW_MS[job.urgency] / 60000;
-      void notify.sendPushNotification(job.selectedApplicantUserId, `No worker accepted in ${mins} minutes`,
+      void notify.sendPushNotification(providerUserId, `No worker accepted in ${mins} minutes`,
         `Nobody accepted "${job.title}" in time. Assign a worker by hand.`, { jobId }, "TEAM_AVAILABILITY_REQUEST").catch(() => undefined);
     }
   }
@@ -785,8 +784,27 @@ export async function expireWorkerWindows() {
 export async function cancelMyBooking(workerUserId: string, jobId: string, reason: string) {
   const job = await prisma.supportRequest.findUnique({
     where: { id: jobId },
-    select: { title: true, status: true, scheduledStartAt: true, assignedWorkerUserId: true, selectedApplicantUserId: true },
+    select: { title: true, status: true, scheduledStartAt: true, assignedWorkerUserId: true, selectedApplicantUserId: true, postedByUserId: true },
   });
+  const own = await prisma.internalShiftOffer.findFirst({
+    where: { jobId, memberUserId: workerUserId, status: "CONFIRMED" },
+    select: { providerUserId: true },
+  });
+  if (job && own && job.postedByUserId === own.providerUserId) {
+    if (job.status !== "OPEN" && job.status !== "ASSIGNED") throw new BadRequestError("This booking can no longer be cancelled.");
+    if (job.scheduledStartAt <= new Date()) throw new BadRequestError("This shift has already started.");
+    await prisma.$transaction([
+      prisma.internalShiftOffer.updateMany({ where: { jobId, memberUserId: workerUserId, status: "CONFIRMED" }, data: { status: "CANCELLED", respondedAt: new Date() } }),
+      prisma.supportRequest.update({
+        where: { id: jobId },
+        data: { status: "OPEN", workerConfirmedAt: null, ...(job.assignedWorkerUserId === workerUserId ? { assignedWorkerUserId: null } : {}) },
+      }),
+    ]);
+    void notify.sendPushNotification(own.providerUserId, "Worker cancelled a booking",
+      `A worker cancelled "${job.title}"${reason.trim() ? ` (${reason.trim()})` : ""}. Your free workers are being asked; you can also assign someone from the request.`, { jobId }, "TEAM_AVAILABILITY_REQUEST").catch(() => undefined);
+    await openVacancyWindow(jobId, [workerUserId]);
+    return { cancelled: true };
+  }
   if (!job || job.assignedWorkerUserId !== workerUserId) throw new ForbiddenError("This booking is not assigned to you.");
   if (job.status !== "ASSIGNED") throw new BadRequestError("This booking can no longer be cancelled.");
   if (job.scheduledStartAt <= new Date()) throw new BadRequestError("This shift has already started.");

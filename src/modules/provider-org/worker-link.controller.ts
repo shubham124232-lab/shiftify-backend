@@ -18,18 +18,17 @@ export async function listWorkerLinks(req: Request, res: Response): Promise<void
   success(res, { links: await svc.listWorkerLinks(req.user.id) });
 }
 
-// POST /provider-org/worker-links  { workerUserId, branchId, teamMemberId? }
+// POST /provider-org/worker-links  { workerUserId, branchId }
 export async function createWorkerLink(req: Request, res: Response): Promise<void> {
   if (!req.user) throw new UnauthorizedError();
   ownerOrAdministrator(req);
-  const body = (req.body ?? {}) as { workerUserId?: unknown; branchId?: unknown; teamMemberId?: unknown };
+  const body = (req.body ?? {}) as { workerUserId?: unknown; branchId?: unknown };
   if (typeof body.workerUserId !== "string" || typeof body.branchId !== "string") {
     throw new ForbiddenError("Choose a worker and a branch.");
   }
   const link = await svc.createWorkerLink(req.user.id, req.actorUserId ?? req.user.id, {
     workerUserId: body.workerUserId,
     branchId: body.branchId,
-    teamMemberId: typeof body.teamMemberId === "string" && body.teamMemberId ? body.teamMemberId : null,
   });
   success(res, { link }, 201);
 }

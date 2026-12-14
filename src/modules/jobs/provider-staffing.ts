@@ -97,6 +97,27 @@ export async function assertWorkerFreeAndEligible(
   await assertWithinWorkerHours(workerUserId, job, name);
 }
 
+/** Why a worker can't take these hours, for greying them out in lists. Null = free. */
+export type Unavailable = "BOOKED" | "OUTSIDE_HOURS" | null;
+export async function unavailableReason(
+  workerUserId: string,
+  job: { id: string; scheduledStartAt: Date; scheduledEndAt: Date },
+): Promise<Unavailable> {
+  try {
+    await assertWorkerFreeAndEligible(workerUserId, "SUPPORT_WORKER", job);
+    return null;
+  } catch (err) {
+    if (!(err instanceof ConflictError)) throw err;
+  }
+  try {
+    await assertWithinWorkerHours(workerUserId, job);
+  } catch (err) {
+    if (!(err instanceof ConflictError)) throw err;
+    return "OUTSIDE_HOURS";
+  }
+  return "BOOKED";
+}
+
 // ─── Hours (Sydney local time: shifts and hours are both set in Sydney) ──────────────────────────────
 const SYDNEY_TZ = "Australia/Sydney";
 const WEEKDAY_CODE: Record<string, WeekDay> = { Mon: "MON", Tue: "TUE", Wed: "WED", Thu: "THU", Fri: "FRI", Sat: "SAT", Sun: "SUN" };
