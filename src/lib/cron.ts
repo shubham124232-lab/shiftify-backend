@@ -372,7 +372,7 @@ export function startCronJobs(): void {
   setInterval(() => void closeUnfilledFastRequests(), 10 * 60 * 1000);
   void expireOffers();
   setInterval(() => void expireOffers(), 5 * 60 * 1000);
-  // 10-minute worker window on Provider bookings: lapse unanswered offers, tell the Provider to assign by hand.
+  // Team window on Provider bookings (per category): lapse unanswered offers, tell the Provider to assign by hand.
   setInterval(() => void expireWorkerWindows(), 60 * 1000);
   // Backup for a poster's Provider pick whose release timer was lost (every minute).
   setInterval(() => void releaseDueProviderPicks().catch((err) => console.error("[cron] pick release failed:", err)), 60 * 1000);

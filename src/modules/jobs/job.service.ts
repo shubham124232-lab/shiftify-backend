@@ -2597,7 +2597,7 @@ async function sendProviderOffer(job: OfferJob, app: OfferApp) {
   // Provider applicant: pick is final, booked at once (no Provider accept step). Same booking as an accepted offer.
   const booked = { ...app, status: "SELECTED", applicationData: { ...offerData(app), offerSentAt: now, offerAcceptedAt: now } };
   await finaliseProviderOffer(job, booked);
-  // 10-minute window: the Provider's managed workers can accept the booking before the Provider assigns by hand.
+  // Team window (per category): the Provider's managed workers can accept the booking before the Provider assigns by hand.
   await openWorkerWindow(job.id).catch(() => undefined);
   void notify.sendPushNotification(
     job.postedByUserId,
@@ -2630,7 +2630,7 @@ async function acceptProviderOffer(job: OfferJob, userId: string) {
   if (app.applicantRole === "SUPPORT_WORKER") await assertWorkerChecksReady(userId, job.id);
   const accepted = { ...app, applicationData: { ...offerData(app), offerAcceptedAt: (offerData(app).offerAcceptedAt as string | undefined) ?? new Date().toISOString() } };
   await finaliseProviderOffer(job, accepted);
-  // 10-minute window: the Provider's managed workers can accept the booking before the Provider assigns by hand.
+  // Team window (per category): the Provider's managed workers can accept the booking before the Provider assigns by hand.
   await openWorkerWindow(job.id).catch(() => undefined);
   void notify.sendPushNotification(
     job.postedByUserId,
@@ -3476,7 +3476,7 @@ async function claimPickFlag(appId: string, flag: "bookingReleasedAt" | "pickUnd
 
 /**
  * After the poster's Undo time: tell everyone about the Provider booking and open the
- * 10-minute worker window. Runs from a timer at pick time, with the cron as a backup.
+ * Team window (per category). Runs from a timer at pick time, with the cron as a backup.
  */
 export async function releaseProviderPick(jobId: string): Promise<boolean> {
   const job = await prisma.supportRequest.findUnique({ where: { id: jobId } });
@@ -3491,7 +3491,7 @@ export async function releaseProviderPick(jobId: string): Promise<boolean> {
 
   const isProvider = app.applicantRole === "PROVIDER";
   await pauseSchedulesOnBooking(job.assignedWorkerUserId ?? providerId);
-  // Only a Provider booking has a team window (Last Minute: 5 min, otherwise 10 min); a worker booking is done.
+  // Only a Provider booking has a team window (per category: Last Minute 5 min, Urgent 10, Short Notice 30, Routine 60); a worker booking is done.
   if (isProvider && !job.assignedWorkerUserId) await openWorkerWindow(jobId).catch(() => undefined);
   const applicant = await prisma.user.findUnique({ where: { id: providerId }, select: { name: true } });
   sendBookingConfirmedNotices(job, providerId, applicant?.name ?? null, job.assignedWorkerUserId, null, true);

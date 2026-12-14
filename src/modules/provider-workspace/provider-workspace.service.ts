@@ -578,19 +578,19 @@ export async function recordInternalOfferResponse(providerUserId: string, offerI
 export async function confirmInternalOffer(providerUserId: string, offerId: string) {
   const offer = await prisma.internalShiftOffer.findUnique({
     where: { id: offerId },
-    include: { job: { select: { id: true, title: true, postedByUserId: true, status: true, scheduledStartAt: true, scheduledEndAt: true, workersRequired: true, assignedWorkerUserId: true } } },
+    include: { job: { select: { id: true, title: true, postedByUserId: true, status: true, urgency: true, scheduledStartAt: true, scheduledEndAt: true, workersRequired: true, assignedWorkerUserId: true } } },
   });
   if (!offer || offer.providerUserId !== providerUserId) throw new NotFoundError("Offer not found");
   if (offer.status === "CONFIRMED") throw new ConflictError("This offer is already confirmed.");
   if (offer.status !== "ACCEPTED") throw new BadRequestError("Only an accepted offer can be confirmed. The worker has not accepted yet.");
   const job = offer.job;
-  // A 10-minute worker window (opened when the Provider accepted the booking) fills the Provider's existing booking.
+  // The team window (opened when the Provider accepted the booking) fills the Provider's existing booking.
   const windowed = offer.windowExpiresAt !== null;
   if (windowed) {
     if (job.status !== "ASSIGNED" || job.assignedWorkerUserId) throw new ConflictError("Another worker has already accepted this shift.");
     if (offer.windowExpiresAt! <= new Date()) {
       await prisma.internalShiftOffer.update({ where: { id: offerId }, data: { status: "EXPIRED" } });
-      throw new BadRequestError("The 10-minute window for this shift has closed.");
+      throw new BadRequestError(`The ${WORKER_WINDOW_MS[job.urgency] / 60000}-minute window for this shift has closed.`);
     }
   } else {
     if (job.postedByUserId !== providerUserId) throw new ForbiddenError("This is not your request.");
@@ -709,12 +709,17 @@ export async function respondToAvailabilityRequest(workerUserId: string, replyId
   return updated;
 }
 
-// ── 10-minute worker window (provider booking) ───────────────────────────────────────────────────────────────
-// Opens when the Provider accepts the booking: every active managed worker gets an offer that lapses in 10 minutes.
+// ── Team window (provider booking) ───────────────────────────────────────────────────────────────────────────
+// Opens when the Provider accepts the booking: every active managed worker gets an offer that lapses after the
+// category window (Last Minute 5 min, Urgent 10, Short Notice 30, Routine 60).
 // Roster staff (no login) are not in the window; the Provider assigns them by hand as before.
-export const WORKER_WINDOW_MS = 10 * 60 * 1000;
-// Last Minute has no 10-minute window for the Provider: the team offer lapses in 5 minutes (spec, booking flow).
-export const LAST_MINUTE_WORKER_WINDOW_MS = 5 * 60 * 1000;
+// Internal (managed team) window per shift category, from the spec timeframe table.
+export const WORKER_WINDOW_MS: Record<"LAST_MINUTE" | "URGENT" | "SHORT_NOTICE" | "ROUTINE", number> = {
+  LAST_MINUTE: 5 * 60 * 1000,
+  URGENT: 10 * 60 * 1000,
+  SHORT_NOTICE: 30 * 60 * 1000,
+  ROUTINE: 60 * 60 * 1000,
+};
 
 export async function openWorkerWindow(jobId: string, excludeUserIds: string[] = []) {
   const job = await prisma.supportRequest.findUnique({
@@ -723,7 +728,7 @@ export async function openWorkerWindow(jobId: string, excludeUserIds: string[] =
   });
   if (!job || !job.selectedApplicantUserId || job.assignedWorkerUserId || job.status !== "ASSIGNED") return;
   if (job.scheduledStartAt <= new Date()) return;
-  const windowMs = job.urgency === "LAST_MINUTE" ? LAST_MINUTE_WORKER_WINDOW_MS : WORKER_WINDOW_MS;
+  const windowMs = WORKER_WINDOW_MS[job.urgency];
   const windowMinutes = windowMs / 60000;
   const providerUserId = job.selectedApplicantUserId;
   const workers = await prisma.user.findMany({
@@ -768,7 +773,7 @@ export async function expireWorkerWindows() {
     if (!job || job.assignedWorkerUserId || job.status !== "ASSIGNED" || !job.selectedApplicantUserId) continue;
     const stillOpen = await prisma.internalShiftOffer.count({ where: { jobId, status: "PENDING", windowExpiresAt: { not: null } } });
     if (stillOpen === 0) {
-      const mins = job.urgency === "LAST_MINUTE" ? LAST_MINUTE_WORKER_WINDOW_MS / 60000 : WORKER_WINDOW_MS / 60000;
+      const mins = WORKER_WINDOW_MS[job.urgency] / 60000;
       void notify.sendPushNotification(job.selectedApplicantUserId, `No worker accepted in ${mins} minutes`,
         `Nobody accepted "${job.title}" in time. Assign a worker by hand.`, { jobId }, "TEAM_AVAILABILITY_REQUEST").catch(() => undefined);
     }
